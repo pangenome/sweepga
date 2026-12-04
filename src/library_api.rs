@@ -16,7 +16,7 @@
 //! - [`create_aligner_adaptive`] — factory for the boxed `Aligner` trait
 //!   object; picks FastGA or wfmash based on the `aligner_name` string.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
@@ -529,22 +529,16 @@ fn sweepga_align_pairwise_generic(
     }
 
     for &(i, j) in pairs {
-        match aligner.align_to_temp_paf(fasta_files[&i].path(), fasta_files[&j].path()) {
-            Ok(pair_paf) => {
-                let contents = std::fs::read(pair_paf.path())?;
-                if !contents.is_empty() {
-                    combined_paf.write_all(&contents)?;
-                }
-            }
-            Err(e) => {
-                log::warn!(
-                    "sweepga: pairwise alignment failed for {} vs {}: {}",
-                    sequences[i].0,
-                    sequences[j].0,
-                    e
-                );
-            }
-        }
+        let pair_paf = aligner
+            .align_to_temp_paf(fasta_files[&i].path(), fasta_files[&j].path())
+            .with_context(|| {
+                format!(
+                    "sweepga: pairwise alignment failed for {} vs {}",
+                    sequences[i].0, sequences[j].0
+                )
+            })?;
+        let contents = std::fs::read(pair_paf.path())?;
+        combined_paf.write_all(&contents)?;
     }
 
     combined_paf.flush()?;

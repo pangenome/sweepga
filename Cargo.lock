@@ -614,11 +614,12 @@ dependencies = [
 [[package]]
 name = "fastga-rs"
 version = "0.1.2"
-source = "git+https://github.com/pangenome/fastga-rs?rev=672596822615ed30a017d223a00da10671eccae1#672596822615ed30a017d223a00da10671eccae1"
+source = "git+https://github.com/pangenome/fastga-rs?rev=6ec03a98defea7a8382221d3c0813e2f22e6a2c2#6ec03a98defea7a8382221d3c0813e2f22e6a2c2"
 dependencies = [
  "anyhow",
  "cc",
  "libc",
+ "log",
  "nix",
  "num_cpus",
  "onecode",
