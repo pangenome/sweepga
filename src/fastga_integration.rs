@@ -474,59 +474,25 @@ impl FastGAIntegration {
         }
 
         // Convert .1aln to PAF with CIGAR using ALNtoPAF -x
-        let paf_output = Command::new(&alnto_paf_bin)
+        let output = Command::new(&alnto_paf_bin)
             .arg("-x") // Generate CIGAR with X/= operators
             .arg(temp_aln_filename)
             .current_dir(working_dir)
-            .output();
+            .output()
+            .with_context(|| format!("Failed to run ALNtoPAF: {}", alnto_paf_bin))?;
 
-        // Clean up temp .1aln file
-        let _ = std::fs::remove_file(&temp_aln);
-
-        match paf_output {
-            Ok(output) if output.status.success() => Ok(output.stdout),
-            Ok(output) => {
-                // ALNtoPAF failed (possibly segfault) - fall back to direct PAF without CIGAR
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                log::warn!(
-                    "[FastGA] ALNtoPAF failed ({}); falling back to PAF without CIGAR",
-                    stderr.trim()
-                );
-
-                // Re-run FastGA with direct PAF output (no CIGAR)
-                let mut fallback_cmd = Command::new(&fastga_bin);
-                fallback_cmd.arg(format!("-T{}", self.config.num_threads));
-                if kmer_freq != 10 {
-                    fallback_cmd.arg(format!("-f{}", kmer_freq));
-                }
-                if self.config.min_alignment_length > 0 {
-                    fallback_cmd.arg(format!("-l{}", self.config.min_alignment_length));
-                }
-                if let Some(min_id) = self.config.min_identity {
-                    if min_id > 0.0 {
-                        fallback_cmd.arg(format!("-i{:.2}", min_id));
-                    }
-                }
-                fallback_cmd
-                    .arg(&query_abs)
-                    .arg(&target_abs)
-                    .current_dir(working_dir);
-
-                let fallback_output = fallback_cmd
-                    .output()
-                    .with_context(|| "FastGA fallback failed")?;
-
-                if !fallback_output.status.success() {
-                    let stderr = String::from_utf8_lossy(&fallback_output.stderr);
-                    anyhow::bail!("FastGA fallback failed: {}", stderr);
-                }
-
-                Ok(fallback_output.stdout)
-            }
-            Err(e) => {
-                anyhow::bail!("Failed to run ALNtoPAF: {}", e);
-            }
+        // Keep the .1aln when ALNtoPAF fails, so the failure can be reproduced
+        if !output.status.success() {
+            anyhow::bail!(
+                "ALNtoPAF failed ({}) on {} (kept): {}",
+                output.status,
+                temp_aln.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
         }
+        std::fs::remove_file(&temp_aln)
+            .with_context(|| format!("Failed to remove {}", temp_aln.display()))?;
+        Ok(output.stdout)
     }
 
     /// Clean up GIX index files only (.gix, .ktab.*, .ktab.*.zst) for a given base path
