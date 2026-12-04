@@ -5,7 +5,7 @@
 use anyhow::{Context, Result};
 use fastga_rs::Config;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -561,30 +561,20 @@ impl FastGAIntegration {
             std::env::set_var("TMPDIR", dir);
         }
 
-        // Frequency is always set by `FastGAIntegration::new`
-        let kmer_freq = self
-            .config
-            .adaptive_seed_cutoff
-            .expect("FastGAIntegration::new always sets adaptive_seed_cutoff") as i32;
-
-        // Create orchestrator to run FastGA binary directly
-        let orchestrator = fastga_rs::orchestrator::FastGAOrchestrator {
-            num_threads: self.config.num_threads as i32,
-            min_length: self.config.min_alignment_length as i32,
-            min_identity: self.config.min_identity.unwrap_or(0.0),
-            kmer_freq,
-            temp_dir: get_temp_dir(self.temp_dir.as_deref()),
-        };
-
         // Run alignment - FastGA creates BOTH .1aln and .1gdb files
-        let aln_path = orchestrator
+        let aln_path = self
+            .align_orchestrator()
             .align_to_1aln(queries, targets)
             .map_err(|e| anyhow::anyhow!("Failed to run FastGA alignment: {e}"))?;
+        Self::move_1aln_to_temp(&aln_path)
+    }
 
+    /// Move a FastGA .1aln and its .1gdb (same base name) to a new temp file and return it.
+    fn move_1aln_to_temp(aln_path: &str) -> Result<NamedTempFile> {
         // Derive .1gdb path from .1aln path
         let gdb_path = aln_path
             .strip_suffix(".1aln")
-            .unwrap_or(&aln_path)
+            .unwrap_or(aln_path)
             .to_string()
             + ".1gdb";
 
@@ -603,7 +593,7 @@ impl FastGAIntegration {
             + ".1gdb";
 
         // Copy BOTH files to temp location
-        std::fs::copy(&aln_path, temp_aln_path).context("Failed to copy .1aln to temp")?;
+        std::fs::copy(aln_path, temp_aln_path).context("Failed to copy .1aln to temp")?;
 
         if std::path::Path::new(&gdb_path).exists() {
             std::fs::copy(&gdb_path, &temp_gdb_path).context("Failed to copy .1gdb to temp")?;
@@ -616,10 +606,67 @@ impl FastGAIntegration {
         }
 
         // Clean up originals
-        let _ = std::fs::remove_file(&aln_path);
+        let _ = std::fs::remove_file(aln_path);
         let _ = std::fs::remove_file(&gdb_path);
 
         Ok(temp_aln)
+    }
+
+    /// Orchestrator for alignment calls with this integration's settings.
+    fn align_orchestrator(&self) -> fastga_rs::orchestrator::FastGAOrchestrator {
+        fastga_rs::orchestrator::FastGAOrchestrator {
+            num_threads: self.config.num_threads as i32,
+            min_length: self.config.min_alignment_length as i32,
+            min_identity: self.config.min_identity.unwrap_or(0.0), // 0.0 means use FastGA default
+            kmer_freq: self
+                .config
+                .adaptive_seed_cutoff
+                .expect("FastGAIntegration::new always sets adaptive_seed_cutoff")
+                as i32,
+            temp_dir: get_temp_dir(self.temp_dir.as_deref()),
+        }
+    }
+
+    /// Build the GDB and GIX of each distinct file in `pairs` once, run `align` on every pair
+    /// in order, then remove the indices. On failure the indices are kept for inspection.
+    fn align_file_pairs<T>(
+        &self,
+        pairs: &[(PathBuf, PathBuf)],
+        mut align: impl FnMut(&fastga_rs::orchestrator::FastGAOrchestrator, &Path, &Path) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut files: Vec<&PathBuf> = pairs.iter().flat_map(|(q, t)| [q, t]).collect();
+        files.sort();
+        files.dedup();
+        let mut gdbs = Vec::with_capacity(files.len());
+        let result = (|| {
+            for file in &files {
+                gdbs.push(self.create_gdb_only(file)?);
+                self.create_index_only(gdbs.last().unwrap())?;
+            }
+            log::info!(
+                "[fastga] Indexed {} files once for {} file pairs",
+                files.len(),
+                pairs.len()
+            );
+            let orchestrator = self.align_orchestrator();
+            pairs
+                .iter()
+                .map(|(q, t)| {
+                    align(&orchestrator, q, t).with_context(|| {
+                        format!("FastGA failed for {} vs {}", q.display(), t.display())
+                    })
+                })
+                .collect::<Result<Vec<T>>>()
+        })();
+        match result {
+            Ok(out) => {
+                for gdb in &gdbs {
+                    Self::cleanup_all(gdb)?;
+                }
+                Ok(out)
+            }
+            Err(e) => Err(e.context(format!("FastGA indices kept: {}", gdbs.join(", ")))),
+        }
     }
 
     /// Run FastGA alignment and write output to a temporary PAF file
@@ -647,20 +694,7 @@ impl FastGAIntegration {
             std::env::set_var("TMPDIR", dir);
         }
 
-        // Frequency is always set by `FastGAIntegration::new`
-        let kmer_freq = self
-            .config
-            .adaptive_seed_cutoff
-            .expect("FastGAIntegration::new always sets adaptive_seed_cutoff") as i32;
-
-        // Create orchestrator to run FastGA binary directly
-        let orchestrator = fastga_rs::orchestrator::FastGAOrchestrator {
-            num_threads: self.config.num_threads as i32,
-            min_length: self.config.min_alignment_length as i32,
-            min_identity: self.config.min_identity.unwrap_or(0.0), // 0.0 means use FastGA default
-            kmer_freq,
-            temp_dir: get_temp_dir(self.temp_dir.as_deref()),
-        };
+        let orchestrator = self.align_orchestrator();
 
         // Get the directory containing the input files (where indexes will be created)
         // Use canonicalize to get absolute path, falling back to current dir
@@ -751,6 +785,31 @@ impl crate::aligner::Aligner for FastGAIntegration {
 
     fn align_to_temp_1aln(&self, queries: &Path, targets: &Path) -> Result<NamedTempFile> {
         self.align_to_temp_1aln(queries, targets)
+    }
+
+    fn align_file_pairs_to_temp_paf(&self, pairs: &[(PathBuf, PathBuf)]) -> Result<NamedTempFile> {
+        let mut out = NamedTempFile::new().context("Failed to create temporary PAF file")?;
+        self.align_file_pairs(pairs, |orchestrator, q, t| {
+            let paf = orchestrator
+                .align_with_existing_indices(q, t)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            out.write_all(&paf).context("Failed to write PAF")
+        })?;
+        out.flush().context("Failed to flush PAF")?;
+        crate::disk_usage::track_file_created(out.path());
+        Ok(out)
+    }
+
+    fn align_file_pairs_to_temp_1aln(
+        &self,
+        pairs: &[(PathBuf, PathBuf)],
+    ) -> Result<Vec<NamedTempFile>> {
+        self.align_file_pairs(pairs, |orchestrator, q, t| {
+            let aln = orchestrator
+                .align_to_1aln(q, t)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            Self::move_1aln_to_temp(&aln)
+        })
     }
 
     fn name(&self) -> &str {
