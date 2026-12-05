@@ -569,6 +569,35 @@ impl FastGAIntegration {
         Self::move_1aln_to_temp(&aln_path)
     }
 
+    /// Align `fasta` with itself to a .1aln, FastGA's native output.
+    ///
+    /// Builds the GDB and GIX next to `fasta`, removes the GIX after the run
+    /// and keeps the GDB, which `ALNtoPAF -x` reads for the sequences. Returns
+    /// the .1aln path (in the directory of `fasta`) and the GDB base path;
+    /// the caller removes both (`cleanup_all` for the GDB).
+    /// With `zstd_level`, the GIX is compressed (GIXpack) before the run.
+    pub fn align_self_to_1aln(&self, fasta: &Path, zstd_level: Option<u32>) -> Result<(PathBuf, String)> {
+        if let Some(ref dir) = self.temp_dir {
+            std::env::set_var("TMPDIR", dir);
+        }
+        let gdb = self.create_gdb_only(fasta)?;
+        self.create_index_only(&gdb)?;
+        if let Some(level) = zstd_level {
+            let base = [".fa", ".fna", ".fasta"]
+                .iter()
+                .find_map(|ext| gdb.strip_suffix(ext))
+                .unwrap_or(&gdb);
+            Self::compress_index(base, level)?;
+        }
+        let aln = self
+            .align_orchestrator()
+            .align_to_1aln(fasta, fasta)
+            .map_err(|e| anyhow::anyhow!("FastGA failed on {}: {e}", fasta.display()))?;
+        Self::cleanup_index(&gdb)?;
+        log::info!("[fastga] {} aligned with itself to {aln}", fasta.display());
+        Ok((PathBuf::from(aln), gdb))
+    }
+
     /// Move a FastGA .1aln and its .1gdb (same base name) to a new temp file and return it.
     fn move_1aln_to_temp(aln_path: &str) -> Result<NamedTempFile> {
         // Derive .1gdb path from .1aln path

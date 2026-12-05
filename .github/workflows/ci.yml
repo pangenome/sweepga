@@ -70,6 +70,7 @@ jobs:
             --test test_error_handling \
             --test test_format_equivalence \
             --test test_format_reading \
+            --test test_format_invariant \
             --test test_genome_pair_grouping \
             --test test_grouping_bug \
             --test test_integration \

@@ -189,6 +189,8 @@ pub struct WfmashBatchAligner {
     /// `--pairs-file` within each per-batch wfmash invocation — so
     /// batching and pair sparsification compose correctly.
     pairs_file: Option<PathBuf>,
+    /// wfmash -n for every batch; `None` keeps wfmash's default.
+    num_mappings: Option<usize>,
 }
 
 impl WfmashBatchAligner {
@@ -199,6 +201,7 @@ impl WfmashBatchAligner {
         temp_dir: Option<String>,
         sparsify: Option<f64>,
         pairs_file: Option<PathBuf>,
+        num_mappings: Option<usize>,
     ) -> Self {
         Self {
             num_threads,
@@ -207,6 +210,7 @@ impl WfmashBatchAligner {
             temp_dir,
             sparsify,
             pairs_file,
+            num_mappings,
         }
     }
 
@@ -221,7 +225,7 @@ impl WfmashBatchAligner {
             None, // segment_length: adapt from avg_seq
             avg_seq,
             self.sparsify,
-            None, // num_mappings
+            self.num_mappings,
             self.pairs_file.clone(),
         )
     }
@@ -1711,3 +1715,4 @@ mod tests {
             peak_zstd, peak_batched);
     }
 }
+

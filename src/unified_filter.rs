@@ -1,193 +1,60 @@
-//! Unified filtering module - works with both .1aln and PAF formats
+//! Filtering of PAF and .1aln files with one metadata definition.
 //!
-//! This module provides format-agnostic filtering by:
-//! 1. Reading alignments into RecordMeta (same structure used by PAF filter)
-//! 2. Using the SAME apply_filters() logic from PafFilter
-//! 3. Writing passing records in the original format using ranks
-//!
-//! Key features:
-//! - No PAF conversion for .1aln files (unless --paf flag is used)
-//! - Preserves exact input format
-//! - Uses SAME filtering logic as PAF filter (no duplication!)
+//! A .1aln is read through the PAF lines `ALNtoPAF -x` writes for it, so a
+//! .1aln and its PAF give the same filter decisions; kept .1aln records are
+//! copied unchanged, trace points included. The filter and writer are the
+//! ones of [`crate::align_pipeline`].
 
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::mapping::ChainStatus;
+use crate::align_pipeline::{AlignFormat, AlignmentFilter, RawAlignments};
 use crate::paf_filter::{FilterConfig, PafFilter, RecordMeta};
 
-/// Extract RecordMeta from .1aln file (analogous to PAF extract_metadata)
+/// Filter metadata of a .1aln (from its `ALNtoPAF -x` lines) and its
+/// sequence name -> id map.
 pub fn extract_1aln_metadata<P: AsRef<Path>>(
     path: P,
 ) -> Result<(Vec<RecordMeta>, HashMap<String, i64>)> {
+    let raw = RawAlignments::from_file(path.as_ref(), AlignFormat::OneAln)?;
+    let filter = PafFilter::new(crate::paf_filter::default_filter_config());
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let metadata = crate::align_pipeline::read_metadata(&raw, &filter, threads)?;
     let path_str = path.as_ref().to_str().context("Invalid path")?;
-
-    // Open .1aln reader
     let mut reader = fastga_rs::AlnReader::open(path_str).context("Failed to open .1aln file")?;
-
-    // Get all sequence names upfront (efficient bulk lookup)
-    let id_to_name = reader.get_all_seq_names();
-
-    // WORKAROUND: onecode-rs get_all_contig_offsets() consumes the first 'A' record
-    // and fails to properly restore file position. We need to explicitly seek to
-    // the first alignment before reading.
-    // See: https://github.com/pangenome/onecode-rs/issues/XXX (TODO: file bug)
-    if let Err(e) = reader.file.goto('A', 1) {
-        // If goto fails (e.g., no alignments), that's OK - read_alignment will return None
-        log::warn!("[unified_filter] could not seek to first alignment: {}", e);
-    }
-
-    // Build reverse mapping for writing
-    let mut name_to_id = HashMap::new();
-    for (id, name) in &id_to_name {
-        name_to_id.insert(name.clone(), *id);
-    }
-
-    // log::info!(
-    //     "[unified_filter] Loaded {} sequence names from .1aln",
-    //     id_to_name.len()
-    // );
-
-    // Read all alignments and create RecordMeta
-    let mut metadata = Vec::new();
-    let mut rank = 0;
-
-    // Note: fastga-rs AlnReader correctly reads X records and calculates identity
-    // The matches field is calculated using the same ALNtoPAF formula:
-    //   - Reads X records (per-tracepoint edit distances) if present
-    //   - Falls back to D record (total diffs) if X records absent
-    //   - Calculates identity = 1 - divergence, where divergence = (sum(X) - del) / query_span / 2.0
-    //   - Derives matches = identity * query_span
-    // This ensures .1aln and PAF formats produce identical filtering results
-
-    while let Some(aln) = reader.read_alignment()? {
-        // Get actual sequence names (not numeric IDs)
-        let query_id_num: i64 = aln.query_name.parse().unwrap_or(-1);
-        let target_id_num: i64 = aln.target_name.parse().unwrap_or(-1);
-
-        let query_name_full = id_to_name
-            .get(&query_id_num)
-            .cloned()
-            .unwrap_or_else(|| aln.query_name.clone());
-        let target_name_full = id_to_name
-            .get(&target_id_num)
-            .cloned()
-            .unwrap_or_else(|| aln.target_name.clone());
-
-        // Truncate to first word (before first space) to match PAF format
-        // FASTA headers can contain descriptions after the ID, but PAF only uses the ID
-        let query_name = query_name_full
-            .split_whitespace()
-            .next()
-            .unwrap_or(&query_name_full)
-            .to_string();
-        let target_name = target_name_full
-            .split_whitespace()
-            .next()
-            .unwrap_or(&target_name_full)
-            .to_string();
-
-        // Calculate identity and matches from .1aln data
-        //
-        // The fastga-rs AlnReader (v0.1.1+) correctly implements X-field reading:
-        // 1. Reads 'X' records (INT_LIST of per-tracepoint edit distances)
-        // 2. Calculates identity using ALNtoPAF formula: 1 - (sum(X) - del) / query_span / 2.0
-        // 3. Derives matches = identity * query_span
-        // 4. Falls back to 'D' record (total diffs) if X records absent
-        //
-        // IMPORTANT: Do NOT use aln.identity() method! It recalculates identity
-        // as matches/(matches+mismatches+gaps) which is NOT compatible with
-        // the ALNtoPAF formula. Instead, derive identity from the matches field
-        // which is pre-calculated using the correct X-field formula.
-
-        let query_span = (aln.query_end - aln.query_start) as u64;
-        let target_span = (aln.target_end - aln.target_start) as u64;
-
-        // ALNtoPAF column 11: (query_span + target_span) / 2
-        let block_length = (query_span + target_span) / 2;
-
-        // Use matches from fastga-rs (calculated using X records)
-        let matches = aln.matches as u64;
-
-        // The PAF path reads identity = 1 - dv, and ALNtoPAF prints dv with
-        // 4 decimals, truncated (ALNtoPAF.c). Use the same value here, so a
-        // file gives the same filter decisions as .1aln and as PAF.
-        let identity = if query_span > 0 {
-            let dv = 10_000 * query_span.saturating_sub(matches) / query_span;
-            1.0 - dv as f64 / 10_000.0
-        } else {
-            0.0
-        };
-
-        // Create RecordMeta (same structure as PAF filter!)
-        metadata.push(RecordMeta {
-            rank,
-            query_name,
-            target_name,
-            query_start: aln.query_start as u64,
-            query_end: aln.query_end as u64,
-            target_start: aln.target_start as u64,
-            target_end: aln.target_end as u64,
-            block_length,
-            identity,
-            matches,
-            alignment_length: block_length, // Total alignment length including gaps
-            strand: aln.strand,
-            chain_id: None,
-            chain_status: ChainStatus::Unassigned,
-            discard: false,
-            overlapped: false,
-        });
-
-        rank += 1;
-    }
-
-    // log::info!(
-    //     "[unified_filter] Read {} alignments from .1aln",
-    //     metadata.len()
-    // );
-
+    let name_to_id = reader
+        .get_all_seq_names()
+        .into_iter()
+        .map(|(id, name)| (name, id))
+        .collect();
     Ok((metadata, name_to_id))
 }
 
-/// Write filtered .1aln using passing ranks
-/// IMPORTANT: Also copies the .1gdb file from input to output to preserve sequence names
+/// Write the records of `input_path` whose rank is in `kept` to a new .1aln,
+/// unchanged, with the GDB skeleton of the input.
 pub fn write_1aln_filtered<P1: AsRef<Path>, P2: AsRef<Path>>(
     input_path: P1,
     output_path: P2,
-    passing_ranks: &HashMap<usize, RecordMeta>,
-    _name_to_id: &HashMap<String, i64>,
+    kept: &HashMap<usize, RecordMeta>,
 ) -> Result<()> {
     let path_str = input_path.as_ref().to_str().context("Invalid path")?;
-
-    // Create output writer with GDB copied from input
-    // This preserves sequence names and GDB skeleton information when filtering
     let mut writer = fastga_rs::AlnWriter::create_with_gdb(
         output_path.as_ref(),
         input_path.as_ref(),
         true, // binary
     )?;
-
-    // Copy the passing records unchanged, trace points included
-    let written =
-        writer.copy_alignments_from(path_str, |rank| passing_ranks.contains_key(&rank))?;
+    let written = writer.copy_alignments_from(path_str, |rank| kept.contains_key(&rank))?;
     anyhow::ensure!(
-        written == passing_ranks.len(),
+        written == kept.len(),
         "wrote {written} .1aln records, expected {}",
-        passing_ranks.len()
+        kept.len()
     );
-
-    // Finalize the output file
     writer.finalize();
-
-    // Ensure file is fully flushed to disk before returning
-    std::thread::sleep(std::time::Duration::from_millis(10));
-
     Ok(())
 }
 
-/// Main unified filtering function - works for both .1aln and PAF
+/// Filter a PAF or .1aln file with `config`.
 pub fn filter_file<P1: AsRef<Path>, P2: AsRef<Path>>(
     input_path: P1,
     output_path: P2,
@@ -199,71 +66,44 @@ pub fn filter_file<P1: AsRef<Path>, P2: AsRef<Path>>(
     filter_file_with(input_path, output_path, &filter, force_paf_output)
 }
 
-/// Same as `filter_file`, with a filter built by the caller.
+/// Filter a PAF or .1aln file with a filter built by the caller. The output
+/// has the input's format, or PAF with `force_paf_output` or a .paf output path.
 pub fn filter_file_with<P1: AsRef<Path>, P2: AsRef<Path>>(
     input_path: P1,
     output_path: P2,
     filter: &PafFilter,
     force_paf_output: bool,
 ) -> Result<()> {
-    let input_str = input_path.as_ref().to_str().context("Invalid input path")?;
-
-    // Determine input format by checking file content
-    // .1aln files are binary OneCode format starting with specific magic bytes
-    let is_1aln = {
-        use std::io::Read;
-        let mut file = std::fs::File::open(&input_path)?;
-        let mut header = [0u8; 16];
-        match file.read(&mut header) {
-            Ok(n) if n >= 2 => {
-                // OneCode format starts with '1' followed by version (ASCII '3')
-                // or has specific binary signatures
-                header[0] == b'1' && header[1] == b' '
-            }
-            _ => {
-                // If we can't read header, fall back to extension check
-                input_str.ends_with(".1aln")
-            }
-        }
-    };
-
-    if is_1aln {
-        // .1aln input workflow
-        // log::info!("[unified_filter] Reading .1aln metadata...");
-        let (metadata, name_to_id) = extract_1aln_metadata(&input_path)?;
-
-        // Use SAME filtering logic as PAF!
-        // log::info!("[unified_filter] Applying filters...");
-        let passing_ranks = filter.apply_filters(metadata)?;
-
-        // log::info!(
-        //     "[unified_filter] {} records passed filtering",
-        //     passing_ranks.len()
-        // );
-
-        // Determine output format
-        let output_str = output_path
-            .as_ref()
-            .to_str()
-            .context("Invalid output path")?;
-        let output_1aln = !force_paf_output && !output_str.ends_with(".paf");
-
-        if output_1aln {
-            // Write .1aln output
-            write_1aln_filtered(&input_path, &output_path, &passing_ranks, &name_to_id)?;
-        } else {
-            // Write PAF output - need to convert .1aln → PAF first
-            // For now, use existing ALNtoPAF tool or implement direct conversion
-            anyhow::bail!("1aln → PAF output not yet implemented in unified filter");
-        }
+    let input = input_path.as_ref();
+    let format = detect_format(input)?;
+    let output = output_path.as_ref();
+    let out_format = if force_paf_output || output.to_string_lossy().ends_with(".paf") {
+        AlignFormat::Paf
     } else {
-        // PAF input workflow - use existing PAF filter directly
-        let input_str = input_path.as_ref();
-        let output_str = output_path.as_ref();
-        filter.filter_paf(input_str, output_str)?;
-    }
-
+        format
+    };
+    let raw = RawAlignments::from_file(input, format)?;
+    let filter = AlignmentFilter {
+        filter: filter.clone(),
+        tree: None,
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    crate::align_pipeline::filter_and_write(&raw, Some(&filter), out_format, output, threads)?;
     Ok(())
+}
+
+/// PAF or .1aln, from the file content (.1aln files start with "1 ").
+pub fn detect_format(path: &Path) -> Result<AlignFormat> {
+    use std::io::Read;
+    let mut header = [0u8; 2];
+    let n = std::fs::File::open(path)
+        .with_context(|| format!("cannot open {}", path.display()))?
+        .read(&mut header)?;
+    Ok(if n == 2 && header == *b"1 " {
+        AlignFormat::OneAln
+    } else {
+        AlignFormat::Paf
+    })
 }
 
 #[cfg(test)]

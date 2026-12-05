@@ -226,6 +226,7 @@ struct CompactMergedChain {
 }
 
 /// PAF filter that preserves original records
+#[derive(Clone)]
 pub struct PafFilter {
     config: FilterConfig,
     #[allow(dead_code)]
@@ -344,7 +345,13 @@ impl PafFilter {
 
     /// Extract metadata from PAF without modifying records (private implementation)
     fn extract_metadata<P: AsRef<Path>>(&self, path: P) -> Result<Vec<RecordMeta>> {
-        let reader = open_paf_input(path.as_ref())?;
+        self.extract_metadata_from_reader(open_paf_input(path.as_ref())?)
+    }
+
+    /// Filter metadata of PAF lines, one record per line, ranked by line number.
+    /// The one metadata definition of every input format: a .1aln is read
+    /// through the PAF lines ALNtoPAF writes for it.
+    pub fn extract_metadata_from_reader<R: BufRead>(&self, reader: R) -> Result<Vec<RecordMeta>> {
         let mut metadata = Vec::new();
         let mut has_cigar = false;
         let mut checked_cigar = false;
@@ -1749,7 +1756,7 @@ impl PafFilter {
     }
 
     /// Write filtered output with annotations
-    fn write_filtered_output<P: AsRef<Path>>(
+    pub fn write_filtered_output<P: AsRef<Path>>(
         &self,
         input_path: P,
         output_path: P,
@@ -1767,19 +1774,7 @@ impl PafFilter {
         for (rank, line) in reader.lines().enumerate() {
             if let Some(meta) = passing.get(&rank) {
                 let mut line = line?;
-
-                // Add our annotations as tags
-                if let Some(ref chain_id) = meta.chain_id {
-                    line.push_str(&format!("\tch:Z:{chain_id}"));
-                }
-                // Output status tag like wfmash does
-                let status_str = match meta.chain_status {
-                    ChainStatus::Scaffold => "scaffold",
-                    ChainStatus::Rescued => "rescued",
-                    ChainStatus::Unassigned => "unassigned",
-                };
-                line.push_str(&format!("\tst:Z:{status_str}"));
-
+                annotate_paf_line(&mut line, meta);
                 writeln!(writer, "{line}")?;
             }
         }
@@ -1789,10 +1784,22 @@ impl PafFilter {
     }
 }
 
-/// Public function to extract PAF metadata without filtering (for testing/debugging)
-#[allow(dead_code)]
-pub fn extract_metadata<P: AsRef<Path>>(path: P) -> Result<(Vec<RecordMeta>, ())> {
-    let config = FilterConfig {
+/// Append the filter's chain id (ch:Z) and status (st:Z) tags to a kept PAF line.
+pub fn annotate_paf_line(line: &mut String, meta: &RecordMeta) {
+    if let Some(ref chain_id) = meta.chain_id {
+        line.push_str(&format!("\tch:Z:{chain_id}"));
+    }
+    let status = match meta.chain_status {
+        ChainStatus::Scaffold => "scaffold",
+        ChainStatus::Rescued => "rescued",
+        ChainStatus::Unassigned => "unassigned",
+    };
+    line.push_str(&format!("\tst:Z:{status}"));
+}
+
+/// A filter configuration that keeps every mapping (many:many, no scaffolds).
+pub fn default_filter_config() -> FilterConfig {
+    FilterConfig {
         chain_gap: 0,
         min_block_length: 0,
         mapping_filter_mode: FilterMode::ManyToMany,
@@ -1814,8 +1821,13 @@ pub fn extract_metadata<P: AsRef<Path>>(path: P) -> Result<(Vec<RecordMeta>, ())
         scoring_function: ScoringFunction::LogLengthIdentity,
         min_identity: 0.0,
         min_scaffold_identity: 0.0,
-    };
+    }
+}
 
+/// Public function to extract PAF metadata without filtering (for testing/debugging)
+#[allow(dead_code)]
+pub fn extract_metadata<P: AsRef<Path>>(path: P) -> Result<(Vec<RecordMeta>, ())> {
+    let config = default_filter_config();
     let filter = PafFilter::new(config);
     let metadata = filter.extract_metadata(path)?;
     Ok((metadata, ()))
