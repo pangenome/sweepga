@@ -87,8 +87,9 @@ pub fn filter_file_with<P1: AsRef<Path>, P2: AsRef<Path>>(
         filter: filter.clone(),
         tree: None,
     };
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    crate::align_pipeline::filter_and_write(&raw, Some(&filter), out_format, output, threads)?;
+    // One ALNtoPAF thread: each thread opens its own temp files, and a thread
+    // per core can pass the open-file limit on large machines.
+    crate::align_pipeline::filter_and_write(&raw, Some(&filter), out_format, output, 1)?;
     Ok(())
 }
 

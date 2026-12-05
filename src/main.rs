@@ -1,17 +1,20 @@
-use sweepga::{agc, aligner, batch_align, binary_paths, disk_usage, fastga_integration, joblist, knn_graph, mash, orchestrator, pansn, wfmash_integration};
+use sweepga::{
+    agc, aligner, batch_align, binary_paths, disk_usage, fastga_integration, joblist, knn_graph,
+    mash, orchestrator, pansn, wfmash_integration,
+};
 
 use anyhow::{Context, Result};
 use clap::Parser;
 
-use sweepga::align_pipeline::{self, AlignFormat};
-use sweepga::cli::{parse_identity_value, parse_metric_number, AlnArgs};
-use sweepga::filter_types::GenomeGrouping;
-use sweepga::paf_filter::ScoringFunction;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::time::Instant;
+use sweepga::align_pipeline::{self, AlignFormat};
+use sweepga::cli::{parse_identity_value, parse_metric_number, AlnArgs};
+use sweepga::filter_types::GenomeGrouping;
+use sweepga::paf_filter::ScoringFunction;
 
 /// Timing context for minimap2-style logging
 struct TimingContext {
@@ -203,8 +206,12 @@ struct Args {
     // Binary-only general options (not passed through the library API).
     // ========================================================================
     /// Number of threads for parallel processing
-    #[clap(short = 't', long = "threads", default_value = "8",
-           help_heading = "General options")]
+    #[clap(
+        short = 't',
+        long = "threads",
+        default_value = "8",
+        help_heading = "General options"
+    )]
     threads: usize,
 
     /// Quiet mode (no progress output)
@@ -228,7 +235,9 @@ fn parse_genome_grouping(mode: &str) -> Result<GenomeGrouping> {
         "pairwise" => GenomeGrouping::Pairwise,
         "none" => GenomeGrouping::None,
         "auto" => GenomeGrouping::Auto,
-        other => anyhow::bail!("unknown --group-by '{other}': use auto, pansn, file, pairwise or none"),
+        other => {
+            anyhow::bail!("unknown --group-by '{other}': use auto, pansn, file, pairwise or none")
+        }
     })
 }
 
@@ -284,7 +293,11 @@ fn identity_thresholds(args: &Args, ani_paf: &str, timing: &TimingContext) -> Re
 
     // Now calculate ANI if needed for identity thresholds
     let ani_percentile = if args.aln.min_identity.to_lowercase().contains("ani")
-        || args.aln.min_scaffold_identity.to_lowercase().contains("ani")
+        || args
+            .aln
+            .min_scaffold_identity
+            .to_lowercase()
+            .contains("ani")
     {
         Some(calculate_ani_stats(ani_paf, ani_method, args.quiet)?)
     } else {
@@ -710,13 +723,7 @@ fn read_fasta_names_and_lengths(fasta_path: &Path) -> Result<(Vec<String>, Vec<u
             if have_current {
                 lengths.push(cur_len);
             }
-            names.push(
-                stripped
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .to_string(),
-            );
+            names.push(stripped.split_whitespace().next().unwrap_or("").to_string());
             cur_len = 0;
             have_current = true;
         } else {
@@ -783,12 +790,9 @@ fn build_genome_assignment(
 /// Returns an empty Vec when none of the input FASTAs carry PanSN
 /// structure — signal for the caller to fall back to the legacy
 /// per-file-pair `sweepga` joblist flow.
-fn pansn_joblist_jobs(
-    fastas: &[String],
-    aln: &AlnArgs,
-) -> Result<Vec<joblist::WfmashPansnJob>> {
-    use sweepga::pansn::{extract_pansn_key, group_indices_by_pansn, PanSnLevel};
+fn pansn_joblist_jobs(fastas: &[String], aln: &AlnArgs) -> Result<Vec<joblist::WfmashPansnJob>> {
     use std::path::PathBuf;
+    use sweepga::pansn::{extract_pansn_key, group_indices_by_pansn, PanSnLevel};
 
     // Collect all contigs across all files, tagged with their source FASTA.
     let mut all_names: Vec<String> = Vec::new();
@@ -821,7 +825,9 @@ fn pansn_joblist_jobs(
     for g in &hap_groups {
         if let Some(&first) = g.first() {
             let key = hap_of[first].clone();
-            hap_file.entry(key).or_insert_with(|| all_files[first].clone());
+            hap_file
+                .entry(key)
+                .or_insert_with(|| all_files[first].clone());
         }
     }
 
@@ -862,8 +868,7 @@ fn pansn_joblist_jobs(
     };
 
     // Collapse contig-pair output to unique haplotype-pair jobs.
-    let mut seen: std::collections::BTreeSet<(String, String)> =
-        std::collections::BTreeSet::new();
+    let mut seen: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
     for (i, j) in contig_pair_indices {
         let (a, b) = (&hap_of[i], &hap_of[j]);
         let pair = if a <= b {
@@ -1052,7 +1057,8 @@ fn process_agc_archive(
             args,
             &temp_base,
             timing,
-        ).map(paf);
+        )
+        .map(paf);
     }
 
     // Non-batch mode: extract all samples to a single temp FASTA
@@ -1068,8 +1074,13 @@ fn process_agc_archive(
     }
 
     let settings = aligner_settings(args, resolve_agc_fastga_freq(args, samples.len()))?;
-    let (mut raw, _) =
-        align_pipeline::align_fastas(&[fasta_path], &settings, &args.aln.sparsify, &mash_params(args))?;
+    let (mut raw, _) = align_pipeline::align_fastas(
+        &[fasta_path],
+        &settings,
+        &args.aln.sparsify,
+        &mash_params(args),
+        None,
+    )?;
     raw.keep(temp_fasta.into_temp_path());
     Ok(raw)
 }
@@ -1557,8 +1568,7 @@ fn process_agc_pairs(
         .flat_map(|p| [p.query.as_str(), p.target.as_str()])
         .collect::<std::collections::HashSet<_>>()
         .len();
-    let wfmash_density =
-        orchestrator::resolve_wfmash_density(&args.aln.sparsify, cohort_size);
+    let wfmash_density = orchestrator::resolve_wfmash_density(&args.aln.sparsify, cohort_size);
     let aligner = create_aligner(
         &args.aln.aligner,
         resolve_agc_fastga_freq(args, cohort_size),
@@ -1668,7 +1678,8 @@ fn process_agc_pairs(
             let pair_alignments = total_alignments - prev_total;
             log::info!(
                 "[pairs]   {} alignments (total: {})",
-                pair_alignments, total_alignments
+                pair_alignments,
+                total_alignments
             );
         }
     }
@@ -1799,7 +1810,10 @@ fn process_agc_batched(
 
         // Compress if requested
         if args.aln.zstd_compress {
-            fastga_integration::FastGAIntegration::compress_index(&gdb_bases[i], args.aln.zstd_level)?;
+            fastga_integration::FastGAIntegration::compress_index(
+                &gdb_bases[i],
+                args.aln.zstd_level,
+            )?;
         }
 
         for j in 0..num_batches {
@@ -1909,9 +1923,9 @@ fn avg_seq_len(path: &Path, file_type: FileType) -> Result<Option<u64>> {
                     continue;
                 }
                 for (name, len) in [(f[0], f[1]), (f[5], f[6])] {
-                    let len = len
-                        .parse()
-                        .with_context(|| format!("bad length '{len}' in {}: {line}", path.display()))?;
+                    let len = len.parse().with_context(|| {
+                        format!("bad length '{len}' in {}: {line}", path.display())
+                    })?;
                     lens.insert(name.to_string(), len);
                 }
             }
@@ -1934,7 +1948,10 @@ fn avg_seq_len(path: &Path, file_type: FileType) -> Result<Option<u64>> {
 
 fn avg_seq_len_from_fai(path: &Path) -> Result<u64> {
     rust_htslib::faidx::Reader::from_path(path).map_err(|e| {
-        anyhow::anyhow!("Failed to read/create FASTA index for {}: {e}", path.display())
+        anyhow::anyhow!(
+            "Failed to read/create FASTA index for {}: {e}",
+            path.display()
+        )
     })?;
     let fai_path = path.with_extension(
         path.extension()
@@ -1954,7 +1971,11 @@ fn avg_seq_len_from_fai(path: &Path) -> Result<u64> {
             }
         }
     }
-    anyhow::ensure!(num_seqs > 0, "FASTA index {} contains no sequences", fai_path.display());
+    anyhow::ensure!(
+        num_seqs > 0,
+        "FASTA index {} contains no sequences",
+        fai_path.display()
+    );
     Ok(total_bases / num_seqs)
 }
 
@@ -2155,9 +2176,8 @@ fn main() -> Result<()> {
             .clone()
             .unwrap_or_else(|| ".".to_string());
         let out_dir_path = Path::new(&out_dir);
-        std::fs::create_dir_all(out_dir_path).with_context(|| {
-            format!("Failed to create joblist output dir '{}'", out_dir)
-        })?;
+        std::fs::create_dir_all(out_dir_path)
+            .with_context(|| format!("Failed to create joblist output dir '{}'", out_dir))?;
 
         let mut out: Box<dyn std::io::Write> = match &args.output_file {
             Some(f) => Box::new(std::fs::File::create(f)?),
@@ -2190,8 +2210,7 @@ fn main() -> Result<()> {
                 pairs.push((args.files[i].clone(), args.files[j].clone()));
             }
         }
-        let bin = std::env::current_exe()
-            .unwrap_or_else(|_| std::path::PathBuf::from("sweepga"));
+        let bin = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("sweepga"));
         let cfg = joblist::JoblistEmitConfig {
             sweepga_bin: &bin,
             output_dir: out_dir_path,
@@ -2230,7 +2249,10 @@ fn main() -> Result<()> {
                 anyhow::bail!("AGC archives cannot be read from stdin - please provide a file path")
             }
         };
-        let typed = tempfile::Builder::new().suffix(suffix).tempfile()?.into_temp_path();
+        let typed = tempfile::Builder::new()
+            .suffix(suffix)
+            .tempfile()?
+            .into_temp_path();
         raw.persist(&typed)?;
         if !args.quiet {
             timing.log("detect", &format!("stdin: {file_type:?}"));
@@ -2243,7 +2265,10 @@ fn main() -> Result<()> {
     };
     if !args.quiet {
         for (i, (file, ftype)) in files.iter().zip(&file_types).enumerate() {
-            timing.log("detect", &format!("Input {}: {} ({:?})", i + 1, file, ftype));
+            timing.log(
+                "detect",
+                &format!("Input {}: {} ({:?})", i + 1, file, ftype),
+            );
         }
     }
     let fasta_inputs = file_types.iter().all(|ft| *ft == FileType::Fasta);
@@ -2262,7 +2287,15 @@ fn main() -> Result<()> {
         _ if fasta_inputs => {
             let paths: Vec<std::path::PathBuf> = files.iter().map(std::path::PathBuf::from).collect();
             let settings = aligner_settings(&args, resolve_fastga_freq(&args, &files)?)?;
-            align_pipeline::align_fastas(&paths, &settings, &args.aln.sparsify, &mash_params(&args))?.0
+            // A .1aln refers to the FASTA of its sequences: several files are joined next to it
+            let joined = match (format, files.len() > 1, &args.output_file) {
+                (AlignFormat::OneAln, true, Some(out)) => Some(Path::new(out).with_extension("fa")),
+                (AlignFormat::OneAln, true, None) => anyhow::bail!(
+                    ".1aln output of several FASTA files needs --output-file: sweepga writes the joined FASTA it refers to next to it"
+                ),
+                _ => None,
+            };
+            align_pipeline::align_fastas(&paths, &settings, &args.aln.sparsify, &mash_params(&args), joined.as_deref())?.0
         }
         (1, FileType::Paf) => align_pipeline::RawAlignments::from_file(Path::new(&files[0]), AlignFormat::Paf)?,
         (1, FileType::Aln) => align_pipeline::RawAlignments::from_file(Path::new(&files[0]), AlignFormat::OneAln)?,
@@ -2271,6 +2304,10 @@ fn main() -> Result<()> {
                 agc_extract_samples(&files[0], extract_dir, &args, &timing)?;
                 return Ok(());
             }
+            anyhow::ensure!(
+                format != AlignFormat::OneAln,
+                ".1aln output refers to FASTA files: extract the AGC samples with --agc-extract-dir and align the FASTA files"
+            );
             let agc_tempdir = args.aln.agc_tempdir.as_deref().or(args.aln.tempdir.as_deref());
             process_agc_archive(&files[0], &args, agc_tempdir, &timing)?
         }
@@ -2279,7 +2316,10 @@ fn main() -> Result<()> {
     if fasta_inputs || file_types[0] == FileType::Agc {
         alignment_time = Some(alignment_start.elapsed().as_secs_f64());
         if !args.quiet {
-            timing.log("align", &format!("Alignment complete ({:.1}s)", alignment_time.unwrap()));
+            timing.log(
+                "align",
+                &format!("Alignment complete ({:.1}s)", alignment_time.unwrap()),
+            );
         }
     }
 
@@ -2287,24 +2327,39 @@ fn main() -> Result<()> {
     let filter = if args.aln.no_filter {
         None
     } else {
-        let wants_ani = format!("{}{}", args.aln.min_identity, args.aln.min_scaffold_identity)
-            .to_lowercase()
-            .contains("ani");
+        let wants_ani = format!(
+            "{}{}",
+            args.aln.min_identity, args.aln.min_scaffold_identity
+        )
+        .to_lowercase()
+        .contains("ani");
         let ani_paf = if wants_ani {
-            let paf = tempfile::Builder::new().suffix(".paf").tempfile()?.into_temp_path();
+            let paf = tempfile::Builder::new()
+                .suffix(".paf")
+                .tempfile()?
+                .into_temp_path();
             align_pipeline::write_paf(&raw, &paf, args.threads)?;
             Some(paf)
         } else {
             None
         };
-        let ani_path = ani_paf.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let ani_path = ani_paf
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let (min_identity, min_scaffold_identity) = identity_thresholds(&args, &ani_path, &timing)?;
         let avg = if args.aln.no_adaptive_scaffolds {
             None
         } else {
             avg_seq_len(Path::new(&files[0]), file_types[0])?
         };
-        let settings = filter_settings(&args, &files, fasta_inputs, min_identity, min_scaffold_identity)?;
+        let settings = filter_settings(
+            &args,
+            &files,
+            fasta_inputs,
+            min_identity,
+            min_scaffold_identity,
+        )?;
         Some(settings.build(avg)?)
     };
 
@@ -2320,11 +2375,15 @@ fn main() -> Result<()> {
             stdout_file.to_path_buf()
         }
     };
-    let report = align_pipeline::filter_and_write(&raw, filter.as_ref(), format, &output, args.threads)?;
+    let report =
+        align_pipeline::filter_and_write(&raw, filter.as_ref(), format, &output, args.threads)?;
     if !args.quiet {
         timing.log(
             "filter",
-            &format!("Kept {} of {} {} records, wrote {format}", report.kept_records, report.raw_records, raw.format),
+            &format!(
+                "Kept {} of {} {} records, wrote {format}",
+                report.kept_records, report.raw_records, raw.format
+            ),
         );
     }
     if args.output_file.is_none() {
@@ -2365,7 +2424,10 @@ fn output_format(args: &Args) -> Result<AlignFormat> {
     .into_iter()
     .filter_map(|(on, f)| on.then_some(f))
     .collect();
-    anyhow::ensure!(flags.len() <= 1, "give at most one of --paf, --1aln and --tpa");
+    anyhow::ensure!(
+        flags.len() <= 1,
+        "give at most one of --paf, --1aln and --tpa"
+    );
     let ext = args
         .output_file
         .as_deref()
@@ -2399,13 +2461,20 @@ fn filter_settings(
         ),
     };
     let grouping = parse_genome_grouping(&args.aln.group_by)?;
-    let genome_assignment = if fasta_inputs && matches!(grouping, GenomeGrouping::Auto | GenomeGrouping::File) {
-        Some(build_genome_assignment(files, grouping == GenomeGrouping::File)?).filter(|m| !m.is_empty())
-    } else {
-        None
-    };
+    let genome_assignment =
+        if fasta_inputs && matches!(grouping, GenomeGrouping::Auto | GenomeGrouping::File) {
+            Some(build_genome_assignment(
+                files,
+                grouping == GenomeGrouping::File,
+            )?)
+            .filter(|m| !m.is_empty())
+        } else {
+            None
+        };
     let tree = match args.aln.sparsify {
-        knn_graph::SparsificationStrategy::TreeSampling(near, far, random) => Some((near, far, random)),
+        knn_graph::SparsificationStrategy::TreeSampling(near, far, random) => {
+            Some((near, far, random))
+        }
         _ => None,
     };
     Ok(align_pipeline::FilterSettings {
@@ -2443,7 +2512,11 @@ fn aligner_settings(args: &Args, kmer_frequency: usize) -> Result<align_pipeline
         map_pct_identity: args.aln.map_pct_identity.clone(),
         temp_dir: args.aln.tempdir.clone(),
         batch_bytes: args.aln.batch_bytes.clone(),
-        batch_size: if args.aln.all_pairs { Some(1) } else { args.aln.batch_size },
+        batch_size: if args.aln.all_pairs {
+            Some(1)
+        } else {
+            args.aln.batch_size
+        },
         max_disk: args.aln.max_disk,
         zstd_level: args.aln.zstd_compress.then_some(args.aln.zstd_level),
         wfmash_num_mappings: None,

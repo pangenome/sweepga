@@ -70,9 +70,7 @@ pub fn create_aligner_adaptive(
             min_aln_length,
             temp_dir,
         ))),
-        other => anyhow::bail!(
-            "Unknown aligner: {other}. Valid options: wfmash, fastga"
-        ),
+        other => anyhow::bail!("Unknown aligner: {other}. Valid options: wfmash, fastga"),
     }
 }
 
@@ -226,9 +224,7 @@ pub fn sweepga_align(
         }
         w.flush()?;
     }
-    let output = tempfile::Builder::new()
-        .suffix(".paf")
-        .tempfile_in(&dir)?;
+    let output = tempfile::Builder::new().suffix(".paf").tempfile_in(&dir)?;
     align_files(&[fasta], config, AlignFormat::Paf, output.path(), None)?;
     Ok(output)
 }

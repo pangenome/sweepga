@@ -67,7 +67,11 @@ pub trait BatchAligner {
     fn cleanup_all(&self) -> Result<()>;
 
     /// Run a single-batch alignment (no partitioning needed).
-    fn align_single(&self, fasta_files: &[String], tempdir: Option<&str>) -> Result<tempfile::NamedTempFile>;
+    fn align_single(
+        &self,
+        fasta_files: &[String],
+        tempdir: Option<&str>,
+    ) -> Result<tempfile::NamedTempFile>;
 }
 
 /// FastGA batch aligner — limits disk usage from GIX index files.
@@ -168,7 +172,11 @@ impl BatchAligner for FastGABatchAligner {
         Ok(())
     }
 
-    fn align_single(&self, fasta_files: &[String], _tempdir: Option<&str>) -> Result<tempfile::NamedTempFile> {
+    fn align_single(
+        &self,
+        fasta_files: &[String],
+        _tempdir: Option<&str>,
+    ) -> Result<tempfile::NamedTempFile> {
         let input_path = std::fs::canonicalize(&fasta_files[0])
             .with_context(|| format!("Failed to resolve path: {}", fasta_files[0]))?;
         self.fastga.align_to_temp_paf(&input_path, &input_path)
@@ -215,7 +223,10 @@ impl WfmashBatchAligner {
     }
 
     /// Create a WfmashIntegration configured for a specific batch FASTA.
-    fn create_wfmash_for(&self, fasta_path: &Path) -> Result<crate::wfmash_integration::WfmashIntegration> {
+    fn create_wfmash_for(
+        &self,
+        fasta_path: &Path,
+    ) -> Result<crate::wfmash_integration::WfmashIntegration> {
         let avg_seq = avg_seq_len_from_fai(fasta_path).ok();
         crate::wfmash_integration::WfmashIntegration::adaptive(
             self.num_threads,
@@ -254,7 +265,11 @@ impl BatchAligner for WfmashBatchAligner {
         Ok(()) // no-op
     }
 
-    fn align_single(&self, fasta_files: &[String], _tempdir: Option<&str>) -> Result<tempfile::NamedTempFile> {
+    fn align_single(
+        &self,
+        fasta_files: &[String],
+        _tempdir: Option<&str>,
+    ) -> Result<tempfile::NamedTempFile> {
         use crate::aligner::Aligner;
         let input_path = std::fs::canonicalize(&fasta_files[0])
             .with_context(|| format!("Failed to resolve path: {}", fasta_files[0]))?;
@@ -403,7 +418,11 @@ fn avg_seq_len_from_fai(path: &Path) -> Result<u64> {
             }
         }
     }
-    anyhow::ensure!(num_seqs > 0, "FASTA index {} contains no sequences", fai_path.display());
+    anyhow::ensure!(
+        num_seqs > 0,
+        "FASTA index {} contains no sequences",
+        fai_path.display()
+    );
     Ok(total_bases / num_seqs)
 }
 
@@ -468,7 +487,10 @@ pub fn partition_into_batches_by_bp(genomes: Vec<GenomeInfo>, max_bp: u64) -> Ve
 /// Partition genomes into batches of at most `max_count` genomes each.
 /// This is the `--batch-size` code path: the user directly controls how many
 /// genomes go into each batch.
-pub fn partition_into_batches_by_count(genomes: Vec<GenomeInfo>, max_count: usize) -> Vec<GenomeBatch> {
+pub fn partition_into_batches_by_count(
+    genomes: Vec<GenomeInfo>,
+    max_count: usize,
+) -> Vec<GenomeBatch> {
     let mut batches: Vec<GenomeBatch> = Vec::new();
     for chunk in genomes.chunks(max_count) {
         let mut batch = GenomeBatch::new();
@@ -560,7 +582,9 @@ pub fn report_batch_plan(batches: &[GenomeBatch], total_bp: u64, quiet: bool) {
 
     log::info!(
         "[batch] Will run {} batch alignments ({} self + {} cross-batch)",
-        total_pairs, self_pairs, cross_pairs
+        total_pairs,
+        self_pairs,
+        cross_pairs
     );
 }
 
@@ -654,13 +678,8 @@ pub fn resolve_batch_bytes_from_sizes(
             }
 
             let total_bp: u64 = genome_sizes.iter().sum();
-            let max_batch_bp = compute_batch_bp_from_budget(
-                total_bp,
-                genome_sizes,
-                n_threads,
-                zstd,
-                budget,
-            );
+            let max_batch_bp =
+                compute_batch_bp_from_budget(total_bp, genome_sizes, n_threads, zstd, budget);
 
             match max_batch_bp {
                 None => {
@@ -668,7 +687,8 @@ pub fn resolve_batch_bytes_from_sizes(
                     let zstd_factor: f64 = if zstd { 0.5 } else { 1.0 };
                     let min_budget = (total_bp as f64 * (1.0 + GDB_FACTOR)) as u64
                         + total_bp / 10
-                        + (largest as f64 * n_threads as f64 * KTAB_PER_THREAD * zstd_factor) as u64;
+                        + (largest as f64 * n_threads as f64 * KTAB_PER_THREAD * zstd_factor)
+                            as u64;
                     anyhow::bail!(
                         "Disk budget {} is too small for input data.\n\
                          Minimum budget: ~{}.\n\
@@ -707,7 +727,11 @@ pub fn resolve_batch_bytes_from_sizes(
                             log::info!(
                                 "[budget] Pre-flight: {} available on /tmp ({})",
                                 format_bytes(available),
-                                if available >= estimated_peak { "OK" } else { "WARNING: may be tight" },
+                                if available >= estimated_peak {
+                                    "OK"
+                                } else {
+                                    "WARNING: may be tight"
+                                },
                             );
                         }
                         if available < estimated_peak {
@@ -721,7 +745,9 @@ pub fn resolve_batch_bytes_from_sizes(
 
                     if bp >= total_bp {
                         if !quiet {
-                            log::info!("[budget] All genomes fit within budget, no batching needed");
+                            log::info!(
+                                "[budget] All genomes fit within budget, no batching needed"
+                            );
                         }
                         return Ok(None);
                     }
@@ -745,7 +771,13 @@ pub fn resolve_batch_bytes(
     if max_disk.is_none() {
         // Fast path: nothing to compute if no budget was set.
         return resolve_batch_bytes_from_sizes(
-            max_disk, batch_bytes, &[], 0, n_threads, zstd, quiet,
+            max_disk,
+            batch_bytes,
+            &[],
+            0,
+            n_threads,
+            zstd,
+            quiet,
         );
     }
     let genomes = parse_genome_sizes(fasta_files)?;
@@ -884,13 +916,17 @@ pub fn run_batch_alignment_with_budget(
             match aligner.prepare_target(i, config.quiet) {
                 Ok(()) => {
                     // Success, continue with batch processing
-                },
+                }
                 Err(e) => {
                     // Check if this is a GIXmake size limit error that should trigger restart
                     if let Some(error_chain) = e.chain().find_map(|err| {
                         err.downcast_ref::<crate::fastga_integration::IndexCreationError>()
                     }) {
-                        if let crate::fastga_integration::IndexCreationError::SizeLimitExceeded { batch_size_mb, .. } = error_chain {
+                        if let crate::fastga_integration::IndexCreationError::SizeLimitExceeded {
+                            batch_size_mb,
+                            ..
+                        } = error_chain
+                        {
                             log::info!(
                                 "[gixmake] Index creation failed for batch {} ({}MB) - batch too large for GIXmake",
                                 i + 1, batch_size_mb
@@ -898,7 +934,7 @@ pub fn run_batch_alignment_with_budget(
 
                             // Set restart reason and clean up
                             restart_reason = RestartReason::IndexSizeLimitExceeded {
-                                batch_size_mb: *batch_size_mb
+                                batch_size_mb: *batch_size_mb,
                             };
                             aligner.cleanup_all()?;
                             budget_exceeded = true; // Reuse existing restart mechanism
@@ -992,15 +1028,13 @@ pub fn run_batch_alignment_with_budget(
                 .iter()
                 .flat_map(|b| b.genomes.iter().map(|g| g.prefix.clone()))
                 .collect();
-            let verification = verify_batch_completeness(
-                merged_paf.path(),
-                &genome_prefixes,
-                !config.keep_self,
-            )?;
+            let verification =
+                verify_batch_completeness(merged_paf.path(), &genome_prefixes, !config.keep_self)?;
             if !config.quiet {
                 log::info!(
                     "[batch] Verification: {}/{} genome pairs present",
-                    verification.found_pairs, verification.expected_pairs,
+                    verification.found_pairs,
+                    verification.expected_pairs,
                 );
             }
 
@@ -1154,10 +1188,16 @@ pub fn run_batch_alignment_generic(
         // Try to prepare target batch - provide helpful error for GIXmake size limit failures
         if let Err(e) = aligner.prepare_target(i, config.quiet) {
             // Check if this is a GIXmake size limit error
-            if let Some(error_chain) = e.chain().find_map(|err| {
-                err.downcast_ref::<crate::fastga_integration::IndexCreationError>()
-            }) {
-                if let crate::fastga_integration::IndexCreationError::SizeLimitExceeded { batch_size_mb, suggested_limit, .. } = error_chain {
+            if let Some(error_chain) = e
+                .chain()
+                .find_map(|err| err.downcast_ref::<crate::fastga_integration::IndexCreationError>())
+            {
+                if let crate::fastga_integration::IndexCreationError::SizeLimitExceeded {
+                    batch_size_mb,
+                    suggested_limit,
+                    ..
+                } = error_chain
+                {
                     return Err(anyhow::anyhow!(
                         "GIXmake index creation failed for batch {} ({}MB). \
                          This batch size exceeds FastGA's index limit. \
@@ -1210,15 +1250,13 @@ pub fn run_batch_alignment_generic(
         .iter()
         .flat_map(|b| b.genomes.iter().map(|g| g.prefix.clone()))
         .collect();
-    let verification = verify_batch_completeness(
-        merged_paf.path(),
-        &genome_prefixes,
-        !config.keep_self,
-    )?;
+    let verification =
+        verify_batch_completeness(merged_paf.path(), &genome_prefixes, !config.keep_self)?;
     if !config.quiet {
         log::info!(
             "[batch] Verification: {}/{} genome pairs present",
-            verification.found_pairs, verification.expected_pairs
+            verification.found_pairs,
+            verification.expected_pairs
         );
     }
 
@@ -1302,15 +1340,23 @@ pub fn run_batch_alignment_by_count(
         // Try to prepare target batch - provide helpful error for GIXmake size limit failures
         if let Err(e) = aligner.prepare_target(i, config.quiet) {
             // Check if this is a GIXmake size limit error
-            if let Some(error_chain) = e.chain().find_map(|err| {
-                err.downcast_ref::<crate::fastga_integration::IndexCreationError>()
-            }) {
-                if let crate::fastga_integration::IndexCreationError::SizeLimitExceeded { batch_size_mb, suggested_limit, .. } = error_chain {
+            if let Some(error_chain) = e
+                .chain()
+                .find_map(|err| err.downcast_ref::<crate::fastga_integration::IndexCreationError>())
+            {
+                if let crate::fastga_integration::IndexCreationError::SizeLimitExceeded {
+                    batch_size_mb,
+                    suggested_limit,
+                    ..
+                } = error_chain
+                {
                     return Err(anyhow::anyhow!(
                         "GIXmake index creation failed for batch {} ({}MB). \
                          This batch size exceeds FastGA's index limit. \
                          Try --batch-bytes {}M or use the disk budget mode for automatic retry.",
-                        i + 1, batch_size_mb, suggested_limit
+                        i + 1,
+                        batch_size_mb,
+                        suggested_limit
                     ));
                 }
             }
@@ -1354,15 +1400,13 @@ pub fn run_batch_alignment_by_count(
         .iter()
         .flat_map(|b| b.genomes.iter().map(|g| g.prefix.clone()))
         .collect();
-    let verification = verify_batch_completeness(
-        merged_paf.path(),
-        &genome_prefixes,
-        !config.keep_self,
-    )?;
+    let verification =
+        verify_batch_completeness(merged_paf.path(), &genome_prefixes, !config.keep_self)?;
     if !config.quiet {
         log::info!(
             "[batch] Verification: {}/{} genome pairs present",
-            verification.found_pairs, verification.expected_pairs
+            verification.found_pairs,
+            verification.expected_pairs
         );
     }
 
@@ -1410,8 +1454,12 @@ pub fn verify_batch_completeness(
     // Scan PAF for found pairs
     let mut found: HashSet<(String, String)> = HashSet::new();
 
-    let file = File::open(paf_path)
-        .with_context(|| format!("Failed to open PAF for verification: {}", paf_path.display()))?;
+    let file = File::open(paf_path).with_context(|| {
+        format!(
+            "Failed to open PAF for verification: {}",
+            paf_path.display()
+        )
+    })?;
     let reader = BufReader::new(file);
 
     for line in reader.lines() {
@@ -1429,10 +1477,7 @@ pub fn verify_batch_completeness(
         found.insert((query_prefix, target_prefix));
     }
 
-    let missing: Vec<(String, String)> = expected
-        .difference(&found)
-        .cloned()
-        .collect::<Vec<_>>();
+    let missing: Vec<(String, String)> = expected.difference(&found).cloned().collect::<Vec<_>>();
 
     if !missing.is_empty() {
         log::warn!(
@@ -1488,7 +1533,8 @@ mod tests {
                 paf,
                 "{}\t1000\t0\t1000\t+\t{}\t1000\t0\t1000\t900\t1000\t60",
                 q, t
-            ).unwrap();
+            )
+            .unwrap();
         }
         paf.flush().unwrap();
 
@@ -1508,7 +1554,8 @@ mod tests {
                 paf,
                 "{}\t1000\t0\t1000\t+\t{}\t1000\t0\t1000\t900\t1000\t60",
                 q, t
-            ).unwrap();
+            )
+            .unwrap();
         }
         paf.flush().unwrap();
 
@@ -1533,7 +1580,8 @@ mod tests {
                 paf,
                 "{}\t1000\t0\t1000\t+\t{}\t1000\t0\t1000\t900\t1000\t60",
                 q, t
-            ).unwrap();
+            )
+            .unwrap();
         }
         paf.flush().unwrap();
 
@@ -1548,13 +1596,30 @@ mod tests {
     #[test]
     fn test_partition_by_bp() {
         let genomes = vec![
-            GenomeInfo { prefix: "A#1#".to_string(), total_bp: 100_000_000, source_file: PathBuf::from("a.fa") },
-            GenomeInfo { prefix: "B#1#".to_string(), total_bp: 100_000_000, source_file: PathBuf::from("a.fa") },
-            GenomeInfo { prefix: "C#1#".to_string(), total_bp: 100_000_000, source_file: PathBuf::from("a.fa") },
+            GenomeInfo {
+                prefix: "A#1#".to_string(),
+                total_bp: 100_000_000,
+                source_file: PathBuf::from("a.fa"),
+            },
+            GenomeInfo {
+                prefix: "B#1#".to_string(),
+                total_bp: 100_000_000,
+                source_file: PathBuf::from("a.fa"),
+            },
+            GenomeInfo {
+                prefix: "C#1#".to_string(),
+                total_bp: 100_000_000,
+                source_file: PathBuf::from("a.fa"),
+            },
         ];
         // 100Mbp each, 150Mbp limit -> 3 batches (one per genome, can't fit two)
         let batches = partition_into_batches_by_bp(genomes.clone(), 150_000_000);
-        assert_eq!(batches.len(), 3, "Expected 3 batches, got {}", batches.len());
+        assert_eq!(
+            batches.len(),
+            3,
+            "Expected 3 batches, got {}",
+            batches.len()
+        );
 
         // 200Mbp limit -> 2 batches (AB, C)
         let batches = partition_into_batches_by_bp(genomes.clone(), 200_000_000);
@@ -1571,11 +1636,31 @@ mod tests {
     #[test]
     fn test_partition_by_count() {
         let genomes = vec![
-            GenomeInfo { prefix: "A#1#".to_string(), total_bp: 100_000_000, source_file: PathBuf::from("a.fa") },
-            GenomeInfo { prefix: "B#1#".to_string(), total_bp: 100_000_000, source_file: PathBuf::from("a.fa") },
-            GenomeInfo { prefix: "C#1#".to_string(), total_bp: 100_000_000, source_file: PathBuf::from("a.fa") },
-            GenomeInfo { prefix: "D#1#".to_string(), total_bp: 100_000_000, source_file: PathBuf::from("a.fa") },
-            GenomeInfo { prefix: "E#1#".to_string(), total_bp: 100_000_000, source_file: PathBuf::from("a.fa") },
+            GenomeInfo {
+                prefix: "A#1#".to_string(),
+                total_bp: 100_000_000,
+                source_file: PathBuf::from("a.fa"),
+            },
+            GenomeInfo {
+                prefix: "B#1#".to_string(),
+                total_bp: 100_000_000,
+                source_file: PathBuf::from("a.fa"),
+            },
+            GenomeInfo {
+                prefix: "C#1#".to_string(),
+                total_bp: 100_000_000,
+                source_file: PathBuf::from("a.fa"),
+            },
+            GenomeInfo {
+                prefix: "D#1#".to_string(),
+                total_bp: 100_000_000,
+                source_file: PathBuf::from("a.fa"),
+            },
+            GenomeInfo {
+                prefix: "E#1#".to_string(),
+                total_bp: 100_000_000,
+                source_file: PathBuf::from("a.fa"),
+            },
         ];
 
         // 2 genomes per batch -> 3 batches (AB, CD, E)
@@ -1606,20 +1691,34 @@ mod tests {
         let n_threads = 8;
 
         // With 2 GB budget → should need no batching (all fits)
-        let bp = compute_batch_bp_from_budget(total_bp, &genome_sizes, n_threads, false, 2_000_000_000);
+        let bp =
+            compute_batch_bp_from_budget(total_bp, &genome_sizes, n_threads, false, 2_000_000_000);
         assert!(bp.is_some());
-        assert!(bp.unwrap() >= total_bp, "Expected >= total_bp, got {}", bp.unwrap());
+        assert!(
+            bp.unwrap() >= total_bp,
+            "Expected >= total_bp, got {}",
+            bp.unwrap()
+        );
 
         // With 500 MB budget → should produce batches
-        let bp = compute_batch_bp_from_budget(total_bp, &genome_sizes, n_threads, false, 500_000_000);
+        let bp =
+            compute_batch_bp_from_budget(total_bp, &genome_sizes, n_threads, false, 500_000_000);
         assert!(bp.is_some());
         let bp_val = bp.unwrap();
         assert!(bp_val < total_bp, "Expected < total_bp, got {}", bp_val);
-        assert!(bp_val >= 12_000_000, "Expected >= largest genome, got {}", bp_val);
+        assert!(
+            bp_val >= 12_000_000,
+            "Expected >= largest genome, got {}",
+            bp_val
+        );
 
         // With zstd → more room (halved index), so batch_bp should be larger
-        let bp_no_zstd = compute_batch_bp_from_budget(total_bp, &genome_sizes, n_threads, false, 500_000_000).unwrap();
-        let bp_zstd = compute_batch_bp_from_budget(total_bp, &genome_sizes, n_threads, true, 500_000_000).unwrap();
+        let bp_no_zstd =
+            compute_batch_bp_from_budget(total_bp, &genome_sizes, n_threads, false, 500_000_000)
+                .unwrap();
+        let bp_zstd =
+            compute_batch_bp_from_budget(total_bp, &genome_sizes, n_threads, true, 500_000_000)
+                .unwrap();
         assert!(bp_zstd >= bp_no_zstd, "zstd should allow larger batches");
     }
 
@@ -1632,7 +1731,10 @@ mod tests {
         // minimum total = ~394M
         // 10M is way too small
         let bp = compute_batch_bp_from_budget(total_bp, &genome_sizes, 8, false, 10_000_000);
-        assert!(bp.is_none(), "Should return None for impossibly small budget");
+        assert!(
+            bp.is_none(),
+            "Should return None for impossibly small budget"
+        );
     }
 
     #[test]
@@ -1651,7 +1753,9 @@ mod tests {
             assert!(
                 max_batch_bp <= old,
                 "Restart {}: batch should not grow ({} > {})",
-                expected_restart, max_batch_bp, old,
+                expected_restart,
+                max_batch_bp,
+                old,
             );
         }
 
@@ -1704,15 +1808,20 @@ mod tests {
         // With batching: index covers only one batch
         let peak_batched = estimate_peak_disk(total_bp, 8, Some(24_000_000), 8, false);
 
-        assert!(peak_batched < peak_no_batch,
+        assert!(
+            peak_batched < peak_no_batch,
             "Batched peak {} should be less than unbatched peak {}",
-            peak_batched, peak_no_batch);
+            peak_batched,
+            peak_no_batch
+        );
 
         // Zstd should reduce peak
         let peak_zstd = estimate_peak_disk(total_bp, 8, Some(24_000_000), 8, true);
-        assert!(peak_zstd < peak_batched,
+        assert!(
+            peak_zstd < peak_batched,
             "Zstd peak {} should be less than non-zstd peak {}",
-            peak_zstd, peak_batched);
+            peak_zstd,
+            peak_batched
+        );
     }
 }
-

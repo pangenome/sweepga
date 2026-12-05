@@ -3,11 +3,11 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 
-/// PAF lines of a .1aln file, from ALNtoPAF.
+/// PAF lines of a .1aln file, from `ALNtoPAF -x` as sweepga reads a .1aln.
 fn paf_lines(aln: &Path) -> Vec<String> {
     let bin = sweepga::binary_paths::get_embedded_binary_path("ALNtoPAF").unwrap();
     let out = Command::new(bin)
-        .arg("-T1")
+        .args(["-x", "-T1"])
         .arg(aln.with_extension(""))
         .current_dir(aln.parent().unwrap())
         .output()
@@ -173,7 +173,7 @@ fn aln_and_paf_inputs_agree() {
         lines
     };
 
-    // Native conversion writes the ALNtoPAF columns
+    // A .1aln is read through its ALNtoPAF -x lines
     let unfiltered = run(&aln, &["--no-filter"]);
     assert!(unfiltered.len() > 10, "{}", unfiltered.len());
     assert_eq!(unfiltered, run(&paf, &["--no-filter"]));

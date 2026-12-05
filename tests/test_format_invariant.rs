@@ -11,7 +11,13 @@ use tempfile::TempDir;
 fn input_with_n_run(dir: &Path) -> PathBuf {
     let mut fasta = std::fs::read("data/B-3106.fa").unwrap();
     // Second record: N-run over sequence positions 1500..1650
-    let header = fasta.iter().enumerate().filter(|(_, &b)| b == b'>').nth(1).unwrap().0;
+    let header = fasta
+        .iter()
+        .enumerate()
+        .filter(|(_, &b)| b == b'>')
+        .nth(1)
+        .unwrap()
+        .0;
     let seq_start = header + fasta[header..].iter().position(|&b| b == b'\n').unwrap() + 1;
     let mut pos = 0;
     for b in fasta[seq_start..].iter_mut().take_while(|b| **b != b'>') {

@@ -74,8 +74,6 @@ pub struct RawAlignments {
     workdir: PathBuf,
     /// Files removed when the alignments are dropped.
     temps: Vec<tempfile::TempPath>,
-    /// FastGA GDB (base path) built for the alignment, removed on drop.
-    gdb: Option<String>,
     /// FASTA file(s) with the sequences of the alignments, when known.
     pub sources: Vec<PathBuf>,
 }
@@ -91,7 +89,10 @@ impl RawAlignments {
         let path = std::fs::canonicalize(path)
             .with_context(|| format!("alignment file {} not found", path.display()))?;
         if format == AlignFormat::Paf
-            && matches!(path.extension().and_then(|e| e.to_str()), Some("gz" | "bgz"))
+            && matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("gz" | "bgz")
+            )
         {
             let plain = tempfile::Builder::new()
                 .prefix(".sweepga-input-")
@@ -114,7 +115,6 @@ impl RawAlignments {
             path,
             workdir,
             temps: Vec::new(),
-            gdb: None,
             sources: Vec::new(),
         })
     }
@@ -131,7 +131,6 @@ impl RawAlignments {
             path: path.to_path_buf(),
             workdir,
             temps: vec![path],
-            gdb: None,
             sources: Vec::new(),
         }
     }
@@ -147,17 +146,6 @@ impl RawAlignments {
     }
 }
 
-impl Drop for RawAlignments {
-    fn drop(&mut self) {
-        if let Some(gdb) = self.gdb.take() {
-            if let Err(e) = crate::fastga_integration::FastGAIntegration::cleanup_all(&gdb) {
-                log::warn!("[sweepga::pipeline] could not remove FastGA GDB {gdb}: {e}");
-            }
-        }
-        self.temps.clear();
-    }
-}
-
 fn parent_dir(path: &Path) -> PathBuf {
     match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
@@ -167,7 +155,8 @@ fn parent_dir(path: &Path) -> PathBuf {
 
 /// Copy `src` to a new file `dst` with default permissions (temp files are 0600).
 fn copy_file(src: &Path, dst: &Path) -> Result<()> {
-    let mut out = std::fs::File::create(dst).with_context(|| format!("cannot create {}", dst.display()))?;
+    let mut out =
+        std::fs::File::create(dst).with_context(|| format!("cannot create {}", dst.display()))?;
     std::io::copy(&mut std::fs::File::open(src)?, &mut out)
         .with_context(|| format!("cannot copy {} to {}", src.display(), dst.display()))?;
     Ok(())
@@ -281,7 +270,9 @@ pub fn parse_filter_mode(mode: &str) -> Result<(FilterMode, Option<usize>, Optio
         match s {
             "many" | "n" | "∞" | "infinity" | "-1" => Ok(None),
             n => match n.parse::<usize>() {
-                Ok(0) | Err(_) => bail!("invalid filter mode '{mode}': use 1:1, 1:many, many:many or N:M with N, M > 0"),
+                Ok(0) | Err(_) => bail!(
+                    "invalid filter mode '{mode}': use 1:1, 1:many, many:many or N:M with N, M > 0"
+                ),
                 Ok(v) => Ok(Some(v)),
             },
         }
@@ -311,10 +302,10 @@ impl FilterSettings {
     /// Build the filter. With `adaptive_scaffolds`, scaffold jump and mass
     /// are clamped to `avg_seq_len` (when known).
     pub fn build(&self, avg_seq_len: Option<u64>) -> Result<AlignmentFilter> {
-        let (mapping_mode, mapping_q, mapping_t) = parse_filter_mode(&self.num_mappings)
-            .context("--num-mappings")?;
-        let (scaffold_mode, scaffold_q, scaffold_t) = parse_filter_mode(&self.scaffold_filter)
-            .context("--scaffold-filter")?;
+        let (mapping_mode, mapping_q, mapping_t) =
+            parse_filter_mode(&self.num_mappings).context("--num-mappings")?;
+        let (scaffold_mode, scaffold_q, scaffold_t) =
+            parse_filter_mode(&self.scaffold_filter).context("--scaffold-filter")?;
         let (jump, mass) = crate::pansn::clamp_scaffold_params(
             self.scaffold_jump,
             self.scaffold_mass,
@@ -473,7 +464,11 @@ pub fn filter_and_write(
     let temp_dir = parent_dir(output);
     log::info!(
         "[sweepga::pipeline] filter {} {} alignments ({}) and write {} to {}",
-        if filter.is_some() { "and keep" } else { "none of the" },
+        if filter.is_some() {
+            "and keep"
+        } else {
+            "none of the"
+        },
         raw.format,
         raw.path.display(),
         format,
@@ -760,7 +755,8 @@ fn paf_key(line: &str) -> Result<Option<AlignmentKey>> {
 /// indels), else one per A record. Uses `ALNtoPAF` (without -x) for the
 /// coordinates of each record.
 fn read_1aln_alignments(path: &Path) -> Result<Vec<AlignmentKey>> {
-    let path = &std::fs::canonicalize(path).with_context(|| format!("{} not found", path.display()))?;
+    let path =
+        &std::fs::canonicalize(path).with_context(|| format!("{} not found", path.display()))?;
     let (chain_of, _) = chain_of_records(path)?;
     let bin = crate::binary_paths::get_embedded_binary_path("ALNtoPAF")?;
     let out = Command::new(&bin)
@@ -846,8 +842,7 @@ pub struct SequenceSet {
 
 impl SequenceSet {
     pub fn avg_len(&self) -> Option<u64> {
-        (!self.names.is_empty())
-            .then(|| self.lengths.iter().sum::<u64>() / self.names.len() as u64)
+        (!self.names.is_empty()).then(|| self.lengths.iter().sum::<u64>() / self.names.len() as u64)
     }
 
     pub fn haplotypes(&self) -> usize {
@@ -873,7 +868,10 @@ fn open_fasta(path: &Path) -> Result<Box<dyn BufRead>> {
 }
 
 /// Call `f(name, sequence)` for every record of the FASTA files.
-fn for_each_record(fastas: &[PathBuf], mut f: impl FnMut(String, Vec<u8>) -> Result<()>) -> Result<()> {
+fn for_each_record(
+    fastas: &[PathBuf],
+    mut f: impl FnMut(String, Vec<u8>) -> Result<()>,
+) -> Result<()> {
     for path in fastas {
         let mut name: Option<String> = None;
         let mut seq = Vec::new();
@@ -973,8 +971,8 @@ pub fn align(
     let n = set.names.len();
     let total = n * n.saturating_sub(1) / 2;
     let subset = pairs.len() < total;
-    if pairs.is_empty() {
-        log::info!("[sweepga::pipeline] no sequence pairs to align ({n} sequences)");
+    if pairs.is_empty() && total > 0 {
+        log::info!("[sweepga::pipeline] no sequence pairs selected ({n} sequences)");
         let empty = tempfile::Builder::new()
             .prefix(".sweepga-empty-")
             .suffix(".paf")
@@ -1072,12 +1070,26 @@ pub fn align(
             )),
             other => bail!("unknown aligner '{other}': use fastga or wfmash"),
         };
-        let config = ba::BatchAlignConfig { keep_self: true, quiet: false };
+        let config = ba::BatchAlignConfig {
+            keep_self: true,
+            quiet: false,
+        };
         let tmp = settings.temp_dir.as_deref();
         let paf = match (settings.batch_size, batch_bytes, settings.max_disk) {
-            (Some(size), _, _) => ba::run_batch_alignment_by_count(&fasta_list, size, aligner.as_ref(), &config, tmp)?,
-            (None, Some(max), Some(budget)) => ba::run_batch_alignment_with_budget(&fasta_list, budget, max, aligner.as_ref(), &config, tmp)?,
-            (None, Some(max), None) => ba::run_batch_alignment_generic(&fasta_list, max, aligner.as_ref(), &config, tmp)?,
+            (Some(size), _, _) => {
+                ba::run_batch_alignment_by_count(&fasta_list, size, aligner.as_ref(), &config, tmp)?
+            }
+            (None, Some(max), Some(budget)) => ba::run_batch_alignment_with_budget(
+                &fasta_list,
+                budget,
+                max,
+                aligner.as_ref(),
+                &config,
+                tmp,
+            )?,
+            (None, Some(max), None) => {
+                ba::run_batch_alignment_generic(&fasta_list, max, aligner.as_ref(), &config, tmp)?
+            }
             (None, None, _) => unreachable!("batches > 1 needs a batch size or batch bytes"),
         };
         RawAlignments::temp(AlignFormat::Paf, paf.into_temp_path(), workdir)
@@ -1090,14 +1102,17 @@ pub fn align(
                     settings.min_aln_length,
                     settings.temp_dir.clone(),
                 );
-                let (aln, gdb) = fastga.align_self_to_1aln(&fasta, settings.zstd_level)?;
-                let mut raw = RawAlignments::temp(
+                ensure!(
+                    settings.zstd_level.is_none(),
+                    "--zstd compresses the indexes of batched FastGA runs: give --batch-bytes, --batch-size or --max-disk with it"
+                );
+                // FastGA builds and removes its own GDB: the .1aln then refers to the FASTA
+                let aln = fastga.align_self_to_1aln(&fasta)?;
+                RawAlignments::temp(
                     AlignFormat::OneAln,
                     tempfile::TempPath::try_from_path(aln)?,
                     workdir,
-                );
-                raw.gdb = Some(gdb);
-                raw
+                )
             }
             "wfmash" => {
                 use crate::aligner::Aligner;
@@ -1120,6 +1135,9 @@ pub fn align(
     };
     let mut raw = raw;
     raw.sources = vec![fasta.clone()];
+    if settings.aligner == "wfmash" {
+        trim_terminal_deletions(&raw.path)?;
+    }
     log::info!(
         "[sweepga::pipeline] {:.1}s {} wrote {} {} records",
         start.elapsed().as_secs_f64(),
@@ -1128,6 +1146,156 @@ pub fn align(
         raw.format
     );
     Ok(raw)
+}
+
+/// Trim terminal deletions from wfmash PAF records, in place.
+///
+/// wfmash patches alignment ends with indels to reach the mapping ends. A
+/// deletion at an alignment end has no query base, so a .1aln trace (indexed
+/// by query positions, one byte of target span per interval) cannot hold a
+/// long one. Every output format gets the same records, so the terminal indel
+/// run is cut back to its innermost deletion in the native PAF, before the
+/// filter: the alignment then starts and ends where .1aln can, keeping every
+/// aligned base pair and terminal insertions. Coordinates, block length,
+/// MAPQ, gi:f and bi:f are recomputed from the CIGAR as wfmash computes them.
+pub fn trim_terminal_deletions(paf: &Path) -> Result<usize> {
+    let text =
+        std::fs::read_to_string(paf).with_context(|| format!("cannot read {}", paf.display()))?;
+    let mut out = String::with_capacity(text.len());
+    let (mut trimmed, mut bp) = (0usize, 0u64);
+    for line in text.lines() {
+        match trim_record(line)? {
+            Some((l, d)) => {
+                out.push_str(&l);
+                trimmed += 1;
+                bp += d;
+            }
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    std::fs::write(paf, out).with_context(|| format!("cannot write {}", paf.display()))?;
+    log::info!(
+        "[sweepga::pipeline] trimmed terminal deletions from {trimmed} of {} wfmash records ({bp} deleted bp)",
+        text.lines().count()
+    );
+    Ok(trimmed)
+}
+
+/// `line` with its terminal deletions trimmed, and the deleted bp removed,
+/// or `None` when it ends on no deletion.
+fn trim_record(line: &str) -> Result<Option<(String, u64)>> {
+    let mut f: Vec<String> = line.split('\t').map(str::to_string).collect();
+    let Some(cg) = f.iter().position(|t| t.starts_with("cg:Z:")) else {
+        return Ok(None);
+    };
+    let mut ops = Vec::new();
+    let mut n = 0u64;
+    for c in f[cg][5..].bytes() {
+        if c.is_ascii_digit() {
+            n = n * 10 + (c - b'0') as u64;
+        } else {
+            ops.push((n, c));
+            n = 0;
+        }
+    }
+    // Innermost deletion of the terminal indel run of `ops` (read in order)
+    let cut = |ops: &mut dyn Iterator<Item = &(u64, u8)>| -> usize {
+        let mut last_d = 0;
+        for (i, &(_, op)) in ops.enumerate() {
+            match op {
+                b'D' => last_d = i + 1,
+                b'I' => {}
+                _ => break,
+            }
+        }
+        last_d
+    };
+    let head = cut(&mut ops.iter());
+    let tail = cut(&mut ops.iter().rev());
+    if head == 0 && tail == 0 {
+        return Ok(None);
+    }
+    ensure!(
+        head + tail < ops.len(),
+        "alignment without aligned bases: {line}"
+    );
+    let sum = |r: &[(u64, u8)], op: u8| r.iter().filter(|o| o.1 == op).map(|o| o.0).sum::<u64>();
+    let (h, t) = (&ops[..head], &ops[ops.len() - tail..]);
+    let (hi, hd, ti, td) = (sum(h, b'I'), sum(h, b'D'), sum(t, b'I'), sum(t, b'D'));
+    let ops = &ops[head..ops.len() - tail];
+    let num = |f: &[String], i: usize| -> Result<u64> {
+        f[i].parse()
+            .with_context(|| format!("bad PAF field {} in: {line}", i + 1))
+    };
+    // CIGAR runs along the target; on '-' its start is the query end
+    let (qs_cut, qe_cut) = if f[4] == "-" { (ti, hi) } else { (hi, ti) };
+    f[2] = (num(&f, 2)? + qs_cut).to_string();
+    f[3] = (num(&f, 3)? - qe_cut).to_string();
+    f[7] = (num(&f, 7)? + hd).to_string();
+    f[8] = (num(&f, 8)? - td).to_string();
+    let count = |op: u8| ops.iter().filter(|o| o.1 == op).count() as u64;
+    let (m, x, i_bp, d_bp) = (
+        sum(ops, b'='),
+        sum(ops, b'X'),
+        sum(ops, b'I'),
+        sum(ops, b'D'),
+    );
+    ensure!(
+        sum(ops, b'M') == 0,
+        "CIGAR with M operations, wfmash writes =/X: {line}"
+    );
+    let gi = m as f64 / (m + x + count(b'I') + count(b'D')) as f64;
+    let bi = m as f64 / (m + x + i_bp + d_bp) as f64;
+    let phred = |p: f64| {
+        if p == 1.0 {
+            255.0
+        } else {
+            let q = -10.0 * p.log10();
+            if !(0.0..=255.0).contains(&q) {
+                255.0
+            } else {
+                q
+            }
+        }
+    };
+    f[9] = m.to_string();
+    f[10] = (m + x + i_bp + d_bp).to_string();
+    f[11] = phred(1.0 - bi).round().to_string();
+    let mut cigar = String::new();
+    for (n, op) in ops {
+        cigar.push_str(&format!("{n}{}", *op as char));
+    }
+    for t in f.iter_mut().skip(12) {
+        if t.starts_with("gi:f:") {
+            *t = format!("gi:f:{}", fmt_g6(gi));
+        } else if t.starts_with("bi:f:") {
+            *t = format!("bi:f:{}", fmt_g6(bi));
+        } else if t.starts_with("cg:Z:") {
+            *t = format!("cg:Z:{cigar}");
+        } else {
+            ensure!(
+                !t.starts_with("MD:Z:") && !t.starts_with("cs:Z:"),
+                "cannot trim a record with {}: {line}",
+                &t[..5]
+            );
+        }
+    }
+    Ok(Some((f.join("\t"), hd + td)))
+}
+
+/// A number as C++ `std::ostream` writes a double by default (%g, 6 digits).
+fn fmt_g6(x: f64) -> String {
+    if x == 0.0 {
+        return "0".to_string();
+    }
+    let exp = x.abs().log10().floor() as i32;
+    let s = format!("{:.*}", (5 - exp).max(0) as usize, x);
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        s
+    }
 }
 
 /// One alignment job.
@@ -1162,29 +1330,43 @@ pub struct JobReport {
 /// Pair selection and alignment of FASTA files: several files are joined
 /// into one, sequence pairs are selected per PanSN haplotype with
 /// `sparsify`, and the FASTA is aligned with itself.
+///
+/// With several files, `joined` (when given) receives the joined FASTA and is
+/// kept: a .1aln refers to the FASTA of its sequences. Otherwise the joined
+/// FASTA is a temp file.
 pub fn align_fastas(
     fastas: &[PathBuf],
     settings: &AlignerSettings,
     sparsify: &SparsificationStrategy,
     mash: &MashParams,
+    joined: Option<&Path>,
 ) -> Result<(RawAlignments, JobReport)> {
     let start = Instant::now();
     ensure!(!fastas.is_empty(), "no FASTA files to align");
     let mut files: Vec<PathBuf> = Vec::new();
     for f in fastas {
-        let f = std::fs::canonicalize(f).with_context(|| format!("FASTA {} not found", f.display()))?;
+        let f =
+            std::fs::canonicalize(f).with_context(|| format!("FASTA {} not found", f.display()))?;
         if !files.contains(&f) {
             files.push(f);
         }
     }
     // FastGA and wfmash align one FASTA with itself: join several files
-    let joined = if files.len() > 1 {
-        let dir = settings.temp_dir.clone().map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let out = tempfile::Builder::new()
-            .prefix(".sweepga-joined-")
-            .suffix(".fa")
-            .tempfile_in(&dir)?;
-        let mut w = BufWriter::new(out.as_file());
+    let joined_temp = if files.len() > 1 {
+        let dir = settings
+            .temp_dir
+            .clone()
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let out = match joined {
+            Some(p) => tempfile::TempPath::try_from_path(p)?,
+            None => tempfile::Builder::new()
+                .prefix(".sweepga-joined-")
+                .suffix(".fa")
+                .tempfile_in(&dir)?
+                .into_temp_path(),
+        };
+        let mut w = BufWriter::new(std::fs::File::create(&out)?);
         for_each_record(&files, |name, seq| {
             writeln!(w, ">{name}")?;
             w.write_all(&seq)?;
@@ -1193,12 +1375,27 @@ pub fn align_fastas(
         })?;
         w.flush()?;
         drop(w);
-        log::info!("[sweepga::pipeline] joined {} FASTA files into {}", files.len(), out.path().display());
-        Some(out.into_temp_path())
+        log::info!(
+            "[sweepga::pipeline] joined {} FASTA files into {}",
+            files.len(),
+            out.display()
+        );
+        match joined {
+            Some(_) => {
+                let path = out.to_path_buf();
+                out.keep()?;
+                Some(Err(path))
+            }
+            None => Some(Ok(out)),
+        }
     } else {
         None
     };
-    let fasta = joined.as_ref().map_or_else(|| files[0].clone(), |p| p.to_path_buf());
+    let fasta = match &joined_temp {
+        None => files[0].clone(),
+        Some(Ok(t)) => t.to_path_buf(),
+        Some(Err(p)) => p.clone(),
+    };
     let set = read_sequence_set(std::slice::from_ref(&fasta))?;
     let haplotypes = set.haplotypes();
     let n = set.names.len();
@@ -1212,8 +1409,8 @@ pub fn align_fastas(
     );
     let density = crate::orchestrator::resolve_wfmash_density(sparsify, haplotypes);
     let mut raw = align(&fasta, &set, &pairs, settings, density)?;
-    if let Some(j) = joined {
-        raw.keep(j);
+    if let Some(Ok(t)) = joined_temp {
+        raw.keep(t);
     }
     let report = JobReport {
         sequences: n,
@@ -1240,13 +1437,35 @@ pub fn run(job: &AlignJob) -> Result<JobReport> {
         job.format,
         job.output.display()
     );
-    let (raw, mut report) = align_fastas(job.fastas, &job.aligner, &job.sparsify, &job.mash_params)?;
+    // A .1aln output refers to its FASTA: several input files are joined next to it
+    let joined = (job.format == AlignFormat::OneAln && job.fastas.len() > 1)
+        .then(|| job.output.with_extension("fa"));
+    let (raw, mut report) = align_fastas(
+        job.fastas,
+        &job.aligner,
+        &job.sparsify,
+        &job.mash_params,
+        joined.as_deref(),
+    )?;
     if let Some(raw_paf) = job.raw_paf {
         let n = write_paf(&raw, raw_paf, job.aligner.num_threads)?;
-        log::info!("[sweepga::pipeline] wrote {n} unfiltered records to {}", raw_paf.display());
+        log::info!(
+            "[sweepga::pipeline] wrote {n} unfiltered records to {}",
+            raw_paf.display()
+        );
     }
-    let filter = job.filter.as_ref().map(|f| f.build(report.avg_seq_len)).transpose()?;
-    let written = filter_and_write(&raw, filter.as_ref(), job.format, job.output, job.aligner.num_threads)?;
+    let filter = job
+        .filter
+        .as_ref()
+        .map(|f| f.build(report.avg_seq_len))
+        .transpose()?;
+    let written = filter_and_write(
+        &raw,
+        filter.as_ref(),
+        job.format,
+        job.output,
+        job.aligner.num_threads,
+    )?;
     report.raw_records = written.raw_records;
     report.kept_records = written.kept_records;
     log::info!(
@@ -1270,10 +1489,46 @@ mod tests {
         assert_eq!(parse_filter_mode("1:many").unwrap().2, None);
         let (m, q, t) = parse_filter_mode("many:many").unwrap();
         assert_eq!((m, q, t), (FilterMode::ManyToMany, None, None));
-        assert_eq!(parse_filter_mode("3:2").unwrap(), (FilterMode::ManyToMany, Some(3), Some(2)));
-        assert_eq!(parse_filter_mode("5").unwrap(), (FilterMode::ManyToMany, Some(5), None));
+        assert_eq!(
+            parse_filter_mode("3:2").unwrap(),
+            (FilterMode::ManyToMany, Some(3), Some(2))
+        );
+        assert_eq!(
+            parse_filter_mode("5").unwrap(),
+            (FilterMode::ManyToMany, Some(5), None)
+        );
         assert!(parse_filter_mode("0:1").is_err());
         assert!(parse_filter_mode("x:y").is_err());
+    }
+
+    #[test]
+    fn terminal_deletions_trimmed() {
+        // + strand, CIGAR ends 2I3D: the deletion goes, the insertion stays
+        let l =
+            "q\t100\t10\t30\t+\tt\t100\t20\t41\t15\t23\t9\tgi:f:0.8\tbi:f:0.6\tcg:Z:10=3X5=2I3D";
+        let (t, d) = trim_record(l).unwrap().unwrap();
+        assert_eq!(d, 3);
+        assert_eq!(t, "q\t100\t10\t30\t+\tt\t100\t20\t38\t15\t20\t6\tgi:f:0.789474\tbi:f:0.75\tcg:Z:10=3X5=2I");
+        // CIGAR ends 2D3I: both go, the query end moves by the insertion
+        let l = "q\t100\t10\t28\t+\tt\t100\t20\t37\t15\t20\t9\tcg:Z:15=2D3I";
+        let (t, _) = trim_record(l).unwrap().unwrap();
+        assert_eq!(
+            t,
+            "q\t100\t10\t25\t+\tt\t100\t20\t35\t15\t15\t255\tcg:Z:15="
+        );
+        // - strand, CIGAR starts 3I4D: the CIGAR start is the query end
+        let l = "q\t100\t10\t28\t-\tt\t100\t20\t39\t15\t22\t9\tgi:f:0.8\tbi:f:0.6\tcg:Z:3I4D15=";
+        let (t, _) = trim_record(l).unwrap().unwrap();
+        assert_eq!(
+            t,
+            "q\t100\t10\t25\t-\tt\t100\t24\t39\t15\t15\t255\tgi:f:1\tbi:f:1\tcg:Z:15="
+        );
+        // Terminal insertions alone stay
+        assert!(trim_record("q\t9\t0\t9\t+\tt\t5\t0\t5\t5\t9\t0\tcg:Z:5=4I")
+            .unwrap()
+            .is_none());
+        assert_eq!(fmt_g6(0.990070123), "0.99007");
+        assert_eq!(fmt_g6(0.6), "0.6");
     }
 
     #[test]
@@ -1282,6 +1537,9 @@ mod tests {
         assert_eq!(AlignFormat::parse("1aln").unwrap(), AlignFormat::OneAln);
         assert_eq!(AlignFormat::parse("tpa").unwrap(), AlignFormat::Tpa);
         assert!(AlignFormat::parse("bam").is_err());
-        assert_eq!(AlignFormat::from_path(Path::new("x.1aln")), Some(AlignFormat::OneAln));
+        assert_eq!(
+            AlignFormat::from_path(Path::new("x.1aln")),
+            Some(AlignFormat::OneAln)
+        );
     }
 }

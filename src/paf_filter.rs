@@ -306,7 +306,10 @@ impl PafFilter {
     ///   - `Auto`: assignment if present, else PanSN, else per-sequence;
     ///   - `None`: per-sequence (no grouping).
     fn genome_key(&self, name: &str, is_query: bool) -> String {
-        let pansn = || name.rfind(self.config.prefix_delimiter).map(|p| name[..=p].to_string());
+        let pansn = || {
+            name.rfind(self.config.prefix_delimiter)
+                .map(|p| name[..=p].to_string())
+        };
         let role = || {
             if is_query {
                 "\u{0}query".to_string()
@@ -325,7 +328,9 @@ impl PafFilter {
             GenomeGrouping::Pairwise => role(),
             GenomeGrouping::PanSn => pansn().unwrap_or_else(|| name.to_string()),
             GenomeGrouping::File => assigned().unwrap_or_else(|| name.to_string()),
-            GenomeGrouping::Auto => assigned().or_else(pansn).unwrap_or_else(|| name.to_string()),
+            GenomeGrouping::Auto => assigned()
+                .or_else(pansn)
+                .unwrap_or_else(|| name.to_string()),
         }
     }
 
@@ -463,7 +468,9 @@ impl PafFilter {
 
         // Report plane sweep if it filtered anything
         if before_plane_sweep != after_plane_sweep {
-            log::info!("[sweepga] Plane sweep: {before_plane_sweep} → {after_plane_sweep} mappings");
+            log::info!(
+                "[sweepga] Plane sweep: {before_plane_sweep} → {after_plane_sweep} mappings"
+            );
         }
 
         // If no scaffolding (scaffold_gap == 0), we're done - return the plane-swept mappings
@@ -1111,7 +1118,6 @@ impl PafFilter {
                 .push(i);
         }
 
-
         // Process each genome pair independently
         let mut all_kept_indices = Vec::new();
 
@@ -1206,7 +1212,6 @@ impl PafFilter {
             self.genome_assignment.as_ref(),
             self.genome_grouping,
         )?;
-
 
         // Return the filtered chains
         Ok(kept_indices
