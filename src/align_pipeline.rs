@@ -1571,7 +1571,7 @@ pub fn align_fastas(
                 .into_temp_path();
             join_fastas(&files, &out)?;
             // wfmash indexes the joined FASTA in <joined>.fai: removed with it
-            let fai = tempfile::TempPath::from_path(format!("{}.fai", out.display()));
+            let fai = tempfile::TempPath::try_from_path(format!("{}.fai", out.display()))?;
             Some(Ok([out, fai]))
         }
         None => None,
