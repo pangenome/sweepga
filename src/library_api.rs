@@ -14,7 +14,9 @@ use anyhow::Result;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use crate::align_pipeline::{AlignFormat, AlignJob, AlignerSettings, FilterSettings};
+use crate::align_pipeline::{
+    AlignFormat, AlignJob, AlignerSettings, FilterSettings, WfmashMappings,
+};
 use crate::aligner::Aligner;
 use crate::fastga_integration::FastGAIntegration;
 use crate::knn_graph::SparsificationStrategy;
@@ -75,12 +77,14 @@ pub fn create_aligner_adaptive(
 }
 
 /// Configuration for in-memory sweepga alignment.
+#[derive(Clone, Debug)]
 pub struct SweepgaAlignConfig {
     /// Number of threads for alignment.
     pub num_threads: usize,
-    /// K-mer frequency for FastGA (pre-resolved via
-    /// `pansn::resolve_fastga_frequency`).
-    pub kmer_frequency: usize,
+    /// FastGA k-mer frequency; `None` = haplotypes x `kmer_frequency_multiplier`
+    /// (see `pansn::fastga_frequency`).
+    pub kmer_frequency: Option<usize>,
+    pub kmer_frequency_multiplier: usize,
     /// Minimum alignment length.
     pub min_aln_length: u64,
     /// Skip filtering entirely.
@@ -113,34 +117,6 @@ pub struct SweepgaAlignConfig {
     pub map_pct_identity: Option<String>,
     /// Batch alignment: max resource usage per batch (e.g. `"2G"`).
     pub batch_bytes: Option<String>,
-    /// wfmash -n. `None` = wfmash default.
-    pub wfmash_num_mappings: Option<usize>,
-}
-
-impl Default for SweepgaAlignConfig {
-    fn default() -> Self {
-        SweepgaAlignConfig {
-            num_threads: 4,
-            kmer_frequency: 10,
-            min_aln_length: 0,
-            no_filter: false,
-            num_mappings: "many:many".to_string(),
-            scaffold_jump: 50_000,
-            scaffold_mass: 10_000,
-            scaffold_filter: "many:many".to_string(),
-            overlap: 0.95,
-            min_identity: 0.0,
-            scaffold_dist: 0,
-            min_map_length: 0,
-            temp_dir: None,
-            sparsify: SparsificationStrategy::None,
-            mash_params: crate::knn_graph::MashParams::default(),
-            aligner: "wfmash".to_string(),
-            map_pct_identity: None,
-            batch_bytes: None,
-            wfmash_num_mappings: None,
-        }
-    }
 }
 
 /// The filter settings of `cfg`: impg's filter, scaffold lengths clamped
@@ -161,11 +137,13 @@ pub fn filter_settings_from_align_cfg(cfg: &SweepgaAlignConfig) -> FilterSetting
     }
 }
 
-/// The aligner settings of `cfg`.
-pub fn aligner_settings_from_align_cfg(cfg: &SweepgaAlignConfig) -> AlignerSettings {
-    AlignerSettings {
+/// The aligner settings of `cfg`: wfmash -n follows the filter's
+/// `num_mappings` (see [`WfmashMappings::from_filter`]).
+pub fn aligner_settings_from_align_cfg(cfg: &SweepgaAlignConfig) -> Result<AlignerSettings> {
+    Ok(AlignerSettings {
         aligner: cfg.aligner.clone(),
         kmer_frequency: cfg.kmer_frequency,
+        kmer_frequency_multiplier: cfg.kmer_frequency_multiplier,
         num_threads: cfg.num_threads,
         min_aln_length: cfg.min_aln_length,
         map_pct_identity: cfg.map_pct_identity.clone(),
@@ -174,8 +152,8 @@ pub fn aligner_settings_from_align_cfg(cfg: &SweepgaAlignConfig) -> AlignerSetti
         batch_size: None,
         max_disk: None,
         zstd_level: None,
-        wfmash_num_mappings: cfg.wfmash_num_mappings,
-    }
+        wfmash_num_mappings: WfmashMappings::from_filter(&cfg.num_mappings, cfg.no_filter)?,
+    })
 }
 
 /// Align FASTA files with the alignment pipeline: pair selection, alignment,
@@ -190,7 +168,8 @@ pub fn align_files(
 ) -> Result<crate::align_pipeline::JobReport> {
     crate::align_pipeline::run(&AlignJob {
         fastas,
-        aligner: aligner_settings_from_align_cfg(config),
+        pairs: crate::align_pipeline::PairRule::All,
+        aligner: aligner_settings_from_align_cfg(config)?,
         sparsify: config.sparsify.clone(),
         mash_params: config.mash_params.clone(),
         filter: (!config.no_filter).then(|| filter_settings_from_align_cfg(config)),

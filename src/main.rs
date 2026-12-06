@@ -1,6 +1,6 @@
 use sweepga::{
     agc, aligner, batch_align, binary_paths, disk_usage, fastga_integration, joblist, knn_graph,
-    mash, orchestrator, pansn, wfmash_integration,
+    mash, orchestrator, wfmash_integration,
 };
 
 use anyhow::{Context, Result};
@@ -171,12 +171,13 @@ enum NSort {
 #[derive(Parser, Debug)]
 #[clap(author, version, about, long_about = None)]
 struct Args {
-    /// PAF (filter) or FASTA (align & filter). Multiple FASTAs for all-pairs alignment
+    /// PAF (filter) or FASTA (align & filter). Two FASTAs: target and query
     #[clap(value_name = "FILE", num_args = 0..,
            long_help = "Input files: FASTA (1+) or PAF (1 only), auto-detected\n\
                         \n  \
                         1 FASTA: align to self and filter\n  \
-                        2+ FASTA: align all pairs and filter\n  \
+                        2 FASTA: align the query (2nd) with the target (1st) and filter\n  \
+                        3+ FASTA: align all pairs and filter\n  \
                         1 PAF: filter alignments\n  \
                         stdin: auto-detect and process")]
     files: Vec<String>,
@@ -1073,9 +1074,10 @@ fn process_agc_archive(
         timing.log("agc", &format!("Extracted to: {}", fasta_path.display()));
     }
 
-    let settings = aligner_settings(args, resolve_agc_fastga_freq(args, samples.len()))?;
+    let settings = aligner_settings(args, Some(resolve_agc_fastga_freq(args, samples.len())))?;
     let (mut raw, _) = align_pipeline::align_fastas(
         &[fasta_path],
+        align_pipeline::PairRule::All,
         &settings,
         &args.aln.sparsify,
         &mash_params(args),
@@ -1867,20 +1869,10 @@ fn process_agc_batched(
     Ok(output_paf)
 }
 
-/// Resolve the effective FastGA k-mer frequency from user args and the input FASTA paths.
-fn resolve_fastga_freq<P: AsRef<Path>>(args: &Args, fastas: &[P]) -> Result<usize> {
-    pansn::resolve_fastga_frequency(
-        args.aln.frequency,
-        args.aln.fastga_frequency_multiplier,
-        fastas,
-    )
-}
-
 /// Resolve the FastGA k-mer frequency for AGC input.
 ///
-/// `resolve_fastga_freq` counts PanSN haplotypes by opening the input files as
-/// FASTA, which fails for an AGC archive (binary). For AGC the selected sample
-/// list *is* the haplotype set, so derive the frequency from the sample count.
+/// For AGC the selected sample list *is* the haplotype set, so the frequency
+/// comes from the sample count, not from PanSN names.
 fn resolve_agc_fastga_freq(args: &Args, num_samples: usize) -> usize {
     args.aln.frequency.unwrap_or_else(|| {
         num_samples
@@ -2286,16 +2278,26 @@ fn main() -> Result<()> {
     let raw = match (files.len(), file_types[0]) {
         _ if fasta_inputs => {
             let paths: Vec<std::path::PathBuf> = files.iter().map(std::path::PathBuf::from).collect();
-            let settings = aligner_settings(&args, resolve_fastga_freq(&args, &files)?)?;
+            let settings = aligner_settings(&args, args.aln.frequency)?;
+            // Two FASTA files are a target and a query
+            let rule = if files.len() == 2 { align_pipeline::PairRule::TargetQuery } else { align_pipeline::PairRule::All };
             // A .1aln refers to the FASTA of its sequences: several files are joined next to it
-            let joined = match (format, files.len() > 1, &args.output_file) {
-                (AlignFormat::OneAln, true, Some(out)) => Some(Path::new(out).with_extension("fa")),
+            let joined = match (format, files.len() > 2, &args.output_file) {
+                (AlignFormat::OneAln, true, Some(out)) => {
+                    let fa = Path::new(out).with_extension("fa");
+                    anyhow::ensure!(
+                        !fa.exists(),
+                        "{} exists: sweepga writes the joined FASTA that {out} refers to there",
+                        fa.display()
+                    );
+                    Some(fa)
+                }
                 (AlignFormat::OneAln, true, None) => anyhow::bail!(
                     ".1aln output of several FASTA files needs --output-file: sweepga writes the joined FASTA it refers to next to it"
                 ),
                 _ => None,
             };
-            align_pipeline::align_fastas(&paths, &settings, &args.aln.sparsify, &mash_params(&args), joined.as_deref())?.0
+            align_pipeline::align_fastas(&paths, rule, &settings, &args.aln.sparsify, &mash_params(&args), joined.as_deref())?.0
         }
         (1, FileType::Paf) => align_pipeline::RawAlignments::from_file(Path::new(&files[0]), AlignFormat::Paf)?,
         (1, FileType::Aln) => align_pipeline::RawAlignments::from_file(Path::new(&files[0]), AlignFormat::OneAln)?,
@@ -2498,8 +2500,11 @@ fn filter_settings(
     })
 }
 
-/// Aligner settings of the CLI flags.
-fn aligner_settings(args: &Args, kmer_frequency: usize) -> Result<align_pipeline::AlignerSettings> {
+/// Aligner settings of the CLI flags; `kmer_frequency` `None` = per haplotype.
+fn aligner_settings(
+    args: &Args,
+    kmer_frequency: Option<usize>,
+) -> Result<align_pipeline::AlignerSettings> {
     anyhow::ensure!(
         !(args.aln.all_pairs && args.aln.batch_size.is_some()),
         "--all-pairs aligns one genome per batch: do not give --batch-size with it"
@@ -2507,6 +2512,7 @@ fn aligner_settings(args: &Args, kmer_frequency: usize) -> Result<align_pipeline
     Ok(align_pipeline::AlignerSettings {
         aligner: args.aln.aligner.clone(),
         kmer_frequency,
+        kmer_frequency_multiplier: args.aln.fastga_frequency_multiplier,
         num_threads: args.threads,
         min_aln_length: args.aln.block_length.unwrap_or(0),
         map_pct_identity: args.aln.map_pct_identity.clone(),
@@ -2519,7 +2525,7 @@ fn aligner_settings(args: &Args, kmer_frequency: usize) -> Result<align_pipeline
         },
         max_disk: args.aln.max_disk,
         zstd_level: args.aln.zstd_compress.then_some(args.aln.zstd_level),
-        wfmash_num_mappings: None,
+        wfmash_num_mappings: align_pipeline::WfmashMappings::Default,
     })
 }
 

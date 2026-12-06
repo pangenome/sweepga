@@ -83,6 +83,7 @@ jobs:
             --test test_scaffold_plane_sweep_filtering \
             --test test_scoring_ranking \
             --test test_synthetic_simple \
+            --test test_target_query \
             --test test_working_integration \
             --test unit_tests \
             -- --test-threads=1

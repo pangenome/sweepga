@@ -574,18 +574,28 @@ impl FastGAIntegration {
         Self::move_1aln_to_temp(&aln_path)
     }
 
-    /// Align `fasta` with itself to a .1aln, FastGA's native output, in the
-    /// directory of `fasta`. FastGA builds and removes its own GDB and index,
-    /// so the .1aln refers to `fasta` for its sequences.
-    pub fn align_self_to_1aln(&self, fasta: &Path) -> Result<PathBuf> {
+    /// Align `query` with `target` (the same file for all-vs-all) to a .1aln,
+    /// FastGA's native output, in the directory of `query`. FastGA builds and
+    /// removes its own GDBs and indices, so the .1aln refers to the FASTA files.
+    pub fn align_in_place_to_1aln(&self, query: &Path, target: &Path) -> Result<PathBuf> {
         if let Some(ref dir) = self.temp_dir {
             std::env::set_var("TMPDIR", dir);
         }
         let aln = self
             .align_orchestrator()
-            .align_to_1aln(fasta, fasta)
-            .map_err(|e| anyhow::anyhow!("FastGA failed on {}: {e}", fasta.display()))?;
-        log::info!("[fastga] {} aligned with itself to {aln}", fasta.display());
+            .align_to_1aln(query, target)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "FastGA failed on {} vs {}: {e}",
+                    query.display(),
+                    target.display()
+                )
+            })?;
+        log::info!(
+            "[fastga] {} aligned with {} to {aln}",
+            query.display(),
+            target.display()
+        );
         Ok(PathBuf::from(aln))
     }
 

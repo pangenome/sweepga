@@ -131,9 +131,8 @@ pub fn count_haplotypes<P: AsRef<Path>>(fasta_paths: &[P]) -> Result<usize> {
         let reader = open_fasta(path)?;
 
         for line in reader.lines() {
-            let line = line.with_context(|| {
-                format!("Failed to read a line from '{}'", path.display())
-            })?;
+            let line =
+                line.with_context(|| format!("Failed to read a line from '{}'", path.display()))?;
             if line.starts_with('>') {
                 if let Some(key) = extract_pansn_key(&line, PanSnLevel::Haplotype) {
                     haplotypes.insert(key);
@@ -148,29 +147,17 @@ pub fn count_haplotypes<P: AsRef<Path>>(fasta_paths: &[P]) -> Result<usize> {
 /// Floor for the haplotype-derived frequency: FastGA's own default.
 pub const MIN_FASTGA_FREQUENCY: usize = 10;
 
-/// Resolve the effective FastGA k-mer frequency threshold.
-///
-/// - If `explicit` is `Some(n)`, returns `n` (user override wins).
-/// - Otherwise counts PanSN haplotypes across `fasta_paths` and returns
-///   `max(num_haplotypes * multiplier, MIN_FASTGA_FREQUENCY)`. FastGA drops
-///   seeds with frequency >= -f, so -f equal to the haplotype count drops
-///   every k-mer shared by all haplotypes: two near-identical haplotypes
-///   gave 0 alignments with -f2. Pass `explicit` for a tighter threshold.
-///
-/// Callers that already have a haplotype count should pass `explicit`
-/// rather than re-counting.
-pub fn resolve_fastga_frequency<P: AsRef<Path>>(
-    explicit: Option<usize>,
-    multiplier: usize,
-    fasta_paths: &[P],
-) -> Result<usize> {
-    if let Some(n) = explicit {
-        return Ok(n);
-    }
-    let num_haplotypes = count_haplotypes(fasta_paths)?;
-    Ok(num_haplotypes
-        .saturating_mul(multiplier.max(1))
-        .max(MIN_FASTGA_FREQUENCY))
+/// The FastGA k-mer frequency threshold (-f): `explicit`, else
+/// `max(haplotypes * multiplier, MIN_FASTGA_FREQUENCY)`. FastGA drops seeds
+/// with frequency >= -f, so -f equal to the haplotype count drops every k-mer
+/// shared by all haplotypes: two near-identical haplotypes gave 0 alignments
+/// with -f2. Pass `explicit` for a tighter threshold.
+pub fn fastga_frequency(explicit: Option<usize>, multiplier: usize, haplotypes: usize) -> usize {
+    explicit.unwrap_or_else(|| {
+        haplotypes
+            .saturating_mul(multiplier.max(1))
+            .max(MIN_FASTGA_FREQUENCY)
+    })
 }
 
 /// Round a value to a "nice" multiple based on its magnitude:
@@ -296,23 +283,19 @@ mod tests {
     fn count_pansn_keys_empty_returns_one() {
         let names: [&str; 0] = [];
         // `.max(1)` invariant: never return 0 for `num * multiplier` math.
-        assert_eq!(count_pansn_keys(names.iter().copied(), PanSnLevel::Haplotype), 1);
+        assert_eq!(
+            count_pansn_keys(names.iter().copied(), PanSnLevel::Haplotype),
+            1
+        );
     }
 
     #[test]
-    fn resolve_frequency_uses_explicit_override() {
-        let empty: [&Path; 0] = [];
-        let f = resolve_fastga_frequency(Some(42), 99, &empty).unwrap();
-        assert_eq!(f, 42);
-    }
-
-    #[test]
-    fn resolve_frequency_floors_derived_value_at_ten() {
-        let empty: [&Path; 0] = [];
-        // No files: 1 haplotype.
-        assert_eq!(resolve_fastga_frequency(None, 3, &empty).unwrap(), 10);
-        assert_eq!(resolve_fastga_frequency(None, 20, &empty).unwrap(), 20);
-        assert_eq!(resolve_fastga_frequency(Some(2), 1, &empty).unwrap(), 2);
+    fn fastga_frequency_explicit_or_floored() {
+        assert_eq!(fastga_frequency(Some(42), 99, 7), 42);
+        assert_eq!(fastga_frequency(Some(2), 1, 7), 2);
+        assert_eq!(fastga_frequency(None, 3, 1), 10);
+        assert_eq!(fastga_frequency(None, 20, 1), 20);
+        assert_eq!(fastga_frequency(None, 0, 50), 50);
     }
 
     #[test]
