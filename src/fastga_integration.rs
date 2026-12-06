@@ -7,8 +7,6 @@ use fastga_rs::Config;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use tempfile::NamedTempFile;
 
 /// Error types specific to GIXmake index creation
@@ -575,8 +573,9 @@ impl FastGAIntegration {
     }
 
     /// Align `query` with `target` (the same file for all-vs-all) to a .1aln,
-    /// FastGA's native output, in the directory of `query`. FastGA builds and
-    /// removes its own GDBs and indices, so the .1aln refers to the FASTA files.
+    /// FastGA's native output, in the temp dir. FastGA builds its GDBs and
+    /// indices in a per-run temp directory and removes them, so the .1aln
+    /// refers to the FASTA files.
     pub fn align_in_place_to_1aln(&self, query: &Path, target: &Path) -> Result<PathBuf> {
         if let Some(ref dir) = self.temp_dir {
             std::env::set_var("TMPDIR", dir);
@@ -703,100 +702,19 @@ impl FastGAIntegration {
         }
     }
 
-    /// Run FastGA alignment and write output to a temporary PAF file
-    /// Pre-builds GDB/GIX indices before invoking FastGA;
+    /// Run FastGA alignment and write output to a temporary PAF file.
+    /// FastGA builds the GDB/GIX of the inputs in a per-run temp directory.
     /// Returns the temporary file handle (which auto-deletes when dropped)
     pub fn align_to_temp_paf(&self, queries: &Path, targets: &Path) -> Result<NamedTempFile> {
-        // Ensure fastga-rs can find binaries
-        // binary_paths::setup_binary_env() in main() already set up PATH
-
-        // Pre-build GDB + GIX up front so FastGA doesn't have to build
-        // them internally on-the-fly (which crashes with a buffer
-        // overflow on small inputs in `batch_align.rs` for the working pattern).
-        let q_gdb = self.create_gdb_only(queries)?;
-        self.create_index_only(&q_gdb)?;
-        let t_gdb = if targets == queries {
-            None
-        } else {
-            let t = self.create_gdb_only(targets)?;
-            self.create_index_only(&t)?;
-            Some(t)
-        };
-
-        // Set TMPDIR for FastGA's internal temp files (ONEcode uses this)
-        if let Some(ref dir) = self.temp_dir {
-            std::env::set_var("TMPDIR", dir);
-        }
-
-        let orchestrator = self.align_orchestrator();
-
-        // Get the directory containing the input files (where indexes will be created)
-        // Use canonicalize to get absolute path, falling back to current dir
-        let index_dir = queries
-            .parent()
-            .and_then(|p| {
-                if p.as_os_str().is_empty() {
-                    None
-                } else {
-                    Some(p)
-                }
-            })
-            .map(|p| p.to_path_buf())
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| Path::new(".").to_path_buf());
-
-        // Start a background thread to monitor index file creation
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_flag_clone = stop_flag.clone();
-        let index_dir_clone = index_dir.clone();
-
-        let monitor_handle = std::thread::spawn(move || {
-            let mut last_size = 0u64;
-            while !stop_flag_clone.load(Ordering::Relaxed) {
-                // Scan for index files and track the delta
-                if let Ok(current_size) =
-                    crate::disk_usage::scan_fastga_index_files(&index_dir_clone)
-                {
-                    if current_size != last_size {
-                        // Record the delta (positive = new files, negative = files deleted)
-                        if current_size > last_size {
-                            crate::disk_usage::add_bytes(current_size - last_size);
-                        } else {
-                            crate::disk_usage::remove_bytes(last_size - current_size);
-                        }
-                        last_size = current_size;
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1000));
-            }
-            // Final cleanup - indexes are deleted after alignment
-            if last_size > 0 {
-                crate::disk_usage::remove_bytes(last_size);
-            }
-        });
-
-        // Run alignment with existing indices (returns PAF bytes directly)
-        let paf_output = orchestrator
+        let paf_output = self
+            .align_orchestrator()
             .align_with_existing_indices(queries, targets)
             .map_err(|e| anyhow::anyhow!("Failed to run FastGA alignment: {e}"))?;
 
-        // Stop the monitor thread (it will cleanup the index bytes on exit)
-        stop_flag.store(true, Ordering::Relaxed);
-        let _ = monitor_handle.join();
-
-        // Best-effort cleanup of the GDB/GIX artifacts we created upfront.
-        let _ = Self::cleanup_all(&q_gdb);
-        if let Some(t) = t_gdb {
-            let _ = Self::cleanup_all(&t);
-        }
-
-        // Write to temporary file
         let mut temp_file = NamedTempFile::new().context("Failed to create temporary PAF file")?;
-
         temp_file
             .write_all(&paf_output)
             .context("Failed to write PAF output to temporary file")?;
-
         temp_file
             .flush()
             .context("Failed to flush temporary file")?;
