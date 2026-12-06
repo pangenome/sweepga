@@ -1209,12 +1209,18 @@ impl GapIndex {
     }
 
     fn is_gap(&self, name: &str, pos: u64) -> Result<bool> {
+        Ok(self.gap_bounds(name, pos, pos + 1)?.is_some())
+    }
+
+    /// First and last N of `name` in [a, b), if any.
+    fn gap_bounds(&self, name: &str, a: u64, b: u64) -> Result<Option<(u64, u64)>> {
         let runs = self
             .0
             .get(name)
             .with_context(|| format!("sequence {name} is not in the FASTA input"))?;
-        let i = runs.partition_point(|r| r.1 <= pos);
-        Ok(i < runs.len() && runs[i].0 <= pos)
+        let i = runs.partition_point(|r| r.1 <= a);
+        let j = runs.partition_point(|r| r.0 < b);
+        Ok((i < j).then(|| (runs[i].0.max(a), runs[j - 1].1.min(b) - 1)))
     }
 }
 
@@ -1222,8 +1228,8 @@ impl GapIndex {
 #[derive(Debug, PartialEq)]
 enum Trim {
     Unchanged,
-    /// New line, deleted bp cut, alignment columns cut in N-runs
-    Trimmed(String, u64, u64),
+    /// New line, deleted bp cut, inserted bp cut, alignment columns cut in N-runs
+    Trimmed(String, u64, u64, u64),
     /// No aligned base pair outside N-runs is left
     Empty,
 }
@@ -1233,10 +1239,12 @@ enum Trim {
 /// Every output format gets the same records, so the native PAF is trimmed
 /// before the filter, where .1aln can start and end an alignment:
 /// - Columns in N-runs go: a .1aln aligns contigs, and N-runs are gaps between them.
-/// - The terminal indel run is cut back to its innermost deletion. wfmash
-///   patches alignment ends with indels to reach the mapping ends. A deletion
-///   at an alignment end has no query base, so a .1aln trace (indexed by query
-///   positions, one byte of target span per interval) cannot hold a long one.
+/// - The terminal indel run is cut back to its innermost deletion or inserted
+///   N. wfmash patches alignment ends with indels to reach the mapping ends.
+///   A deletion at an alignment end has no query base, so a .1aln trace
+///   (indexed by query positions, one byte of target span per interval)
+///   cannot hold a long one. Inserted bases past a query N-run lie in another
+///   contig with no aligned base pair, so a .1aln has no record for them.
 ///
 /// Every other aligned base pair and terminal insertions stay. Records with
 /// no aligned base pair outside N-runs are dropped. Coordinates, block
@@ -1246,14 +1254,16 @@ pub fn trim_record_ends(paf: &Path, gaps: &GapIndex) -> Result<usize> {
     let text =
         std::fs::read_to_string(paf).with_context(|| format!("cannot read {}", paf.display()))?;
     let mut out = String::with_capacity(text.len());
-    let (mut trimmed, mut dropped, mut del_bp, mut gap_cols) = (0usize, 0usize, 0u64, 0u64);
+    let (mut trimmed, mut dropped) = (0usize, 0usize);
+    let (mut del_bp, mut ins_bp, mut gap_cols) = (0u64, 0u64, 0u64);
     for line in text.lines() {
         match trim_record(line, gaps)? {
             Trim::Unchanged => out.push_str(line),
-            Trim::Trimmed(l, d, g) => {
+            Trim::Trimmed(l, d, i, g) => {
                 out.push_str(&l);
                 trimmed += 1;
                 del_bp += d;
+                ins_bp += i;
                 gap_cols += g;
             }
             Trim::Empty => {
@@ -1265,7 +1275,7 @@ pub fn trim_record_ends(paf: &Path, gaps: &GapIndex) -> Result<usize> {
     }
     std::fs::write(paf, out).with_context(|| format!("cannot write {}", paf.display()))?;
     log::info!(
-        "[sweepga::pipeline] trimmed the ends of {trimmed} of {} wfmash records: {del_bp} terminal deleted bp, {gap_cols} alignment columns in N-runs; dropped {dropped} records aligned only in N-runs",
+        "[sweepga::pipeline] trimmed the ends of {trimmed} of {} wfmash records: {del_bp} terminal deleted bp, {ins_bp} terminal inserted bp, {gap_cols} alignment columns in N-runs; dropped {dropped} records aligned only in N-runs",
         text.lines().count()
     );
     Ok(trimmed)
@@ -1300,7 +1310,7 @@ fn trim_record(line: &str, gaps: &GapIndex) -> Result<Trim> {
     // Query and target bp cut at the CIGAR front and back. The CIGAR runs
     // along the target; on '-' its front is the query end.
     let mut used = [(0u64, 0u64); 2];
-    let (mut del_bp, mut gap_cols) = (0u64, 0u64);
+    let (mut del_bp, mut ins_bp, mut gap_cols) = (0u64, 0u64, 0u64);
     for (e, front) in [(0usize, true), (1, false)] {
         loop {
             // Columns in N-runs
@@ -1334,7 +1344,7 @@ fn trim_record(line: &str, gaps: &GapIndex) -> Result<Trim> {
                 used[e].1 += (op != b'I') as u64;
                 gap_cols += 1;
             }
-            // Terminal indel run, up to its innermost deletion
+            // Terminal indel run, up to its innermost deletion or inserted N
             let run: Vec<(u64, u8)> = if front {
                 ops.iter()
                     .copied()
@@ -1347,21 +1357,46 @@ fn trim_record(line: &str, gaps: &GapIndex) -> Result<Trim> {
                     .take_while(|o| matches!(o.1, b'I' | b'D'))
                     .collect()
             };
-            let cut = run.iter().rposition(|o| o.1 == b'D').map_or(0, |i| i + 1);
-            if cut == 0 {
-                break;
-            }
-            for &(len, op) in &run[..cut] {
-                if front {
-                    ops.pop_front()
-                } else {
-                    ops.pop_back()
-                };
+            // Cut ops before the k-th whole, and its outer bp
+            let (mut cut, mut uq) = (None, used[e].0);
+            for (k, &(len, op)) in run.iter().enumerate() {
                 if op == b'D' {
-                    used[e].1 += len;
-                    del_bp += len;
+                    cut = Some((k, len));
+                    continue;
+                }
+                let (a, b) = if front != rev {
+                    (qs + uq, qs + uq + len)
                 } else {
-                    used[e].0 += len;
+                    (qe - uq - len, qe - uq)
+                };
+                if let Some((lo, hi)) = gaps.gap_bounds(&f[0], a, b)? {
+                    cut = Some((k, if front != rev { hi + 1 - a } else { b - lo }));
+                }
+                uq += len;
+            }
+            let Some((k, bp)) = cut else { break };
+            for (i, &(len, op)) in run[..=k].iter().enumerate() {
+                let n = if i == k { bp } else { len };
+                let end = if front {
+                    ops.front_mut()
+                } else {
+                    ops.back_mut()
+                }
+                .unwrap();
+                end.0 -= n;
+                if end.0 == 0 {
+                    if front {
+                        ops.pop_front()
+                    } else {
+                        ops.pop_back()
+                    };
+                }
+                if op == b'D' {
+                    used[e].1 += n;
+                    del_bp += n;
+                } else {
+                    used[e].0 += n;
+                    ins_bp += n;
                 }
             }
         }
@@ -1420,7 +1455,7 @@ fn trim_record(line: &str, gaps: &GapIndex) -> Result<Trim> {
             );
         }
     }
-    Ok(Trim::Trimmed(f.join("\t"), del_bp, gap_cols))
+    Ok(Trim::Trimmed(f.join("\t"), del_bp, ins_bp, gap_cols))
 }
 
 /// A number as C++ `std::ostream` writes a double by default (%g, 6 digits).
@@ -1713,7 +1748,7 @@ mod tests {
         };
         let none = gaps(vec![]);
         let trim = |l: &str, g: &GapIndex| match trim_record(l, g).unwrap() {
-            Trim::Trimmed(t, d, n) => (t, d, n),
+            Trim::Trimmed(t, d, i, n) => (t, d, i, n),
             other => panic!("{other:?}"),
         };
         // + strand, CIGAR ends 2I3D: the deletion goes, the insertion stays
@@ -1724,6 +1759,7 @@ mod tests {
             (
                 "q\t100\t10\t30\t+\tt\t100\t20\t38\t15\t20\t6\tgi:f:0.789474\tbi:f:0.75\tcg:Z:10=3X5=2I".to_string(),
                 3,
+                0,
                 0
             )
         );
@@ -1749,7 +1785,31 @@ mod tests {
             (
                 "q\t100\t13\t30\t+\tt\t100\t25\t42\t17\t17\t255\tcg:Z:17=".to_string(),
                 2,
+                0,
                 3
+            )
+        );
+        // - strand, CIGAR starts 9I over query N-run 31..37 and 3 bp past it
+        // (yeast11 ZP591#0#chrV vs CR85#0#chrV): the whole insertion goes
+        let l = "q\t100\t10\t40\t-\tt\t100\t20\t41\t21\t30\t9\tcg:Z:9I21=";
+        assert_eq!(
+            trim(l, &gaps(vec![(31, 37)])),
+            (
+                "q\t100\t10\t31\t-\tt\t100\t20\t41\t21\t21\t255\tcg:Z:21=".to_string(),
+                0,
+                9,
+                0
+            )
+        );
+        // + strand, CIGAR ends 9I with N-run 33..36 inside: bp from the innermost N on go
+        let l = "q\t100\t10\t40\t+\tt\t100\t20\t41\t21\t30\t9\tcg:Z:21=9I";
+        assert_eq!(
+            trim(l, &gaps(vec![(33, 36)])),
+            (
+                "q\t100\t10\t33\t+\tt\t100\t20\t41\t21\t23\t11\tcg:Z:21=2I".to_string(),
+                0,
+                7,
+                0
             )
         );
         // - strand ending in a query N-run: the CIGAR front is the query end
