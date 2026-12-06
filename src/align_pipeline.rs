@@ -1042,8 +1042,8 @@ pub fn align(
         (None, None) => 1,
     };
     ensure!(
-        same || batches == 1,
-        "--batch-bytes, --batch-size and --max-disk split one FASTA into genome batches: not with a target and a query FASTA"
+        same || (settings.batch_size.is_none() && batch_bytes.is_none()),
+        "--batch-bytes, --batch-size, --max-disk and --all-pairs split one FASTA into genome batches: not with a target and a query FASTA"
     );
     let kmer_frequency = crate::pansn::fastga_frequency(
         settings.kmer_frequency,

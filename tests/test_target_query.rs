@@ -68,7 +68,11 @@ fn check(aligner: &str, ext: &str) {
             .arg("--paf")
             .output()
             .unwrap();
-        assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
+        assert!(
+            res.status.success(),
+            "{}",
+            String::from_utf8_lossy(&res.stderr)
+        );
         String::from_utf8(res.stdout).unwrap()
     };
     let (t, q) = (names(&target), names(&query));
@@ -106,4 +110,30 @@ fn wfmash_target_query_paf() {
 #[test]
 fn wfmash_target_query_1aln() {
     check("wfmash", "1aln");
+}
+
+#[test]
+fn target_query_rejects_batching() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = generate_base_sequence(5_000, 5);
+    let fa = |name: &str| {
+        let p = dir.path().join(format!("{name}.fa"));
+        std::fs::write(&p, format!(">{name}#1#chr\n{base}\n")).unwrap();
+        p
+    };
+    let (target, query) = (fa("T"), fa("Q"));
+    for flag in [&["--all-pairs"][..], &["--batch-size", "1"]] {
+        let res = Command::new(env!("CARGO_BIN_EXE_sweepga"))
+            .args(flag)
+            .arg(&target)
+            .arg(&query)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&res.stderr);
+        assert!(!res.status.success(), "{flag:?} accepted");
+        assert!(
+            err.contains("not with a target and a query FASTA"),
+            "{flag:?}: {err}"
+        );
+    }
 }
