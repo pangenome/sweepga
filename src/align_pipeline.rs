@@ -185,8 +185,9 @@ pub fn count_records(format: AlignFormat, path: &Path) -> Result<usize> {
 pub struct AlignerSettings {
     /// `fastga` or `wfmash`.
     pub aligner: String,
-    /// FastGA k-mer frequency cutoff (-f).
-    pub kmer_frequency: usize,
+    /// FastGA k-mer frequency cutoff (-f); `None` = haplotypes x `kmer_frequency_multiplier`.
+    pub kmer_frequency: Option<usize>,
+    pub kmer_frequency_multiplier: usize,
     pub num_threads: usize,
     /// Minimum alignment length (FastGA -l, wfmash -l); 0 = aligner default.
     pub min_aln_length: u64,
@@ -202,7 +203,37 @@ pub struct AlignerSettings {
     /// Compress FastGA indexes with zstd at this level.
     pub zstd_level: Option<u32>,
     /// wfmash -n.
-    pub wfmash_num_mappings: Option<usize>,
+    pub wfmash_num_mappings: WfmashMappings,
+}
+
+/// wfmash -n, the mappings kept per query segment and target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WfmashMappings {
+    /// wfmash's default.
+    Default,
+    Fixed(usize),
+    /// One per input sequence: no limit before the filter.
+    PerSequence,
+}
+
+impl WfmashMappings {
+    /// -n for the filter's n:m-best `num_mappings`: the larger side, or no
+    /// limit when a side is unbounded or the filter is off.
+    pub fn from_filter(num_mappings: &str, no_filter: bool) -> Result<Self> {
+        let (_, q, t) = parse_filter_mode(num_mappings).context("--num-mappings")?;
+        Ok(match (no_filter, q, t) {
+            (false, Some(q), Some(t)) => Self::Fixed(q.max(t)),
+            _ => Self::PerSequence,
+        })
+    }
+
+    fn resolve(self, sequences: usize) -> Option<usize> {
+        match self {
+            Self::Default => None,
+            Self::Fixed(n) => Some(n),
+            Self::PerSequence => Some(sequences.max(1)),
+        }
+    }
 }
 
 /// The settings of sweepga's filter. One struct for every caller, so a
@@ -597,8 +628,9 @@ fn write_format(
         }
         (AlignFormat::Paf, AlignFormat::OneAln) => {
             ensure!(
-                !sources.is_empty(),
-                "writing .1aln from PAF alignments needs the FASTA files of their sequences"
+                matches!(sources.len(), 1 | 2),
+                "writing .1aln from PAF alignments needs the FASTA file(s) of their sequences: one, or a query and a target, {} given",
+                sources.len()
             );
             let bin = crate::binary_paths::get_embedded_binary_path("PAFtoALN")?;
             // PAFtoALN reads <base>.paf and writes <base>.1aln
@@ -607,31 +639,11 @@ fn write_format(
                 .tempdir_in(temp_dir)?;
             let base = dir.path().join("alignments");
             std::fs::copy(native, base.with_extension("paf"))?;
-            // One source: query and target names of every record resolve in it
-            let source = if sources.len() == 1 {
-                sources[0].clone()
-            } else {
-                let joined = dir.path().join("sequences.fa");
-                let mut w = BufWriter::new(std::fs::File::create(&joined)?);
-                let mut seen = HashSet::new();
-                for_each_record(sources, |name, seq| {
-                    ensure!(seen.insert(name.clone()), "duplicate sequence name {name}");
-                    writeln!(w, ">{name}")?;
-                    w.write_all(&seq)?;
-                    writeln!(w)?;
-                    Ok(())
-                })?;
-                w.flush()?;
-                log::info!(
-                    "[sweepga::pipeline] joined {} FASTA files for PAFtoALN",
-                    sources.len()
-                );
-                joined
-            };
+            // Query names resolve in the first source, target names in the last
             let status = Command::new(&bin)
                 .arg(format!("-T{}", threads.max(1)))
                 .arg(&base)
-                .arg(&source)
+                .args(sources)
                 .status()
                 .with_context(|| format!("cannot run {}", bin.display()))?;
             ensure!(status.success(), "PAFtoALN failed ({status})");
@@ -895,6 +907,15 @@ fn for_each_record(
     Ok(())
 }
 
+/// Which sequence pairs of the input FASTA files to align.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairRule {
+    /// Every pair of sequences, of one file or of several, joined into one.
+    All,
+    /// A target and a query file: only target x query pairs, both files aligned in place.
+    TargetQuery,
+}
+
 /// Names and lengths of the sequences of `fastas`.
 pub fn read_sequence_set(fastas: &[PathBuf]) -> Result<SequenceSet> {
     let mut set = SequenceSet {
@@ -954,22 +975,31 @@ pub fn select_pairs(
     ))
 }
 
-/// Align `fasta` with itself, restricted to `pairs` (indices into `set`),
-/// and return the alignments in the aligner's format: .1aln for FastGA
-/// (PAF when batched, as each batch pair has its own GDB), PAF for wfmash.
+/// Align `query` with `target` (the same file to align it with itself),
+/// restricted to `pairs` (indices into `set`, the sequences of both), and
+/// return the alignments in the aligner's format: .1aln for FastGA (PAF when
+/// batched, as each batch pair has its own GDB), PAF for wfmash.
 pub fn align(
-    fasta: &Path,
+    target: &Path,
+    query: &Path,
     set: &SequenceSet,
     pairs: &[(usize, usize)],
     settings: &AlignerSettings,
     wfmash_density: Option<f64>,
 ) -> Result<RawAlignments> {
     let start = Instant::now();
-    let fasta = std::fs::canonicalize(fasta)
-        .with_context(|| format!("FASTA {} not found", fasta.display()))?;
-    let workdir = parent_dir(&fasta);
+    let canon = |f: &Path| {
+        std::fs::canonicalize(f).with_context(|| format!("FASTA {} not found", f.display()))
+    };
+    let (target, query) = (canon(target)?, canon(query)?);
+    let same = target == query;
+    let workdir = parent_dir(&query);
     let n = set.names.len();
-    let total = n * n.saturating_sub(1) / 2;
+    let total = if same {
+        n * n.saturating_sub(1) / 2
+    } else {
+        pairs.len()
+    };
     let subset = pairs.len() < total;
     if pairs.is_empty() && total > 0 {
         log::info!("[sweepga::pipeline] no sequence pairs selected ({n} sequences)");
@@ -980,7 +1010,7 @@ pub fn align(
             .into_temp_path();
         return Ok(RawAlignments::temp(AlignFormat::Paf, empty, workdir));
     }
-    let fasta_list = [fasta.to_string_lossy().into_owned()];
+    let fasta_list = [target.to_string_lossy().into_owned()];
     let batch_bytes = settings
         .batch_bytes
         .as_deref()
@@ -1011,17 +1041,28 @@ pub fn align(
         (None, Some(_)) => usize::MAX, // disk budget: batches chosen while aligning
         (None, None) => 1,
     };
+    ensure!(
+        same || (settings.batch_size.is_none() && batch_bytes.is_none()),
+        "--batch-bytes, --batch-size, --max-disk and --all-pairs split one FASTA into genome batches: not with a target and a query FASTA"
+    );
+    let kmer_frequency = crate::pansn::fastga_frequency(
+        settings.kmer_frequency,
+        settings.kmer_frequency_multiplier,
+        set.haplotypes(),
+    );
+    let wfmash_num_mappings = settings.wfmash_num_mappings.resolve(n);
     log::info!(
-        "[sweepga::pipeline] align {} with {}: {} of {total} sequence pairs, {} batch(es), threads {}, k-mer frequency {}, min length {}, map identity {:?}, wfmash -n {:?}, density {:?}",
-        fasta.display(),
+        "[sweepga::pipeline] align {} with {} by {}: {} of {total} sequence pairs, {} batch(es), threads {}, k-mer frequency {}, min length {}, map identity {:?}, wfmash -n {:?}, density {:?}",
+        query.display(),
+        target.display(),
         settings.aligner,
         pairs.len(),
         if batches == usize::MAX { "budgeted".to_string() } else { batches.to_string() },
         settings.num_threads,
-        settings.kmer_frequency,
+        kmer_frequency,
         settings.min_aln_length,
         settings.map_pct_identity,
-        settings.wfmash_num_mappings,
+        wfmash_num_mappings,
         wfmash_density
     );
     let pairs_file = if subset && settings.aligner == "wfmash" {
@@ -1058,10 +1099,10 @@ pub fn align(
                 settings.temp_dir.clone(),
                 wfmash_density,
                 pairs_path,
-                settings.wfmash_num_mappings,
+                wfmash_num_mappings,
             )),
             "fastga" => Box::new(ba::FastGABatchAligner::new(
-                settings.kmer_frequency,
+                kmer_frequency,
                 settings.num_threads,
                 settings.min_aln_length,
                 settings.temp_dir.clone(),
@@ -1097,7 +1138,7 @@ pub fn align(
         match settings.aligner.as_str() {
             "fastga" => {
                 let fastga = crate::fastga_integration::FastGAIntegration::new(
-                    settings.kmer_frequency,
+                    kmer_frequency,
                     settings.num_threads,
                     settings.min_aln_length,
                     settings.temp_dir.clone(),
@@ -1107,7 +1148,7 @@ pub fn align(
                     "--zstd compresses the indexes of batched FastGA runs: give --batch-bytes, --batch-size or --max-disk with it"
                 );
                 // FastGA builds and removes its own GDB: the .1aln then refers to the FASTA
-                let aln = fastga.align_self_to_1aln(&fasta)?;
+                let aln = fastga.align_in_place_to_1aln(&query, &target)?;
                 RawAlignments::temp(
                     AlignFormat::OneAln,
                     tempfile::TempPath::try_from_path(aln)?,
@@ -1124,17 +1165,22 @@ pub fn align(
                     None,
                     set.avg_len(),
                     wfmash_density,
-                    settings.wfmash_num_mappings,
+                    wfmash_num_mappings,
                     pairs_path,
                 )?
-                .align_to_temp_paf(&fasta, &fasta)?;
+                .align_to_temp_paf(&query, &target)?;
                 RawAlignments::temp(AlignFormat::Paf, paf.into_temp_path(), workdir)
             }
             other => bail!("unknown aligner '{other}': use fastga or wfmash"),
         }
     };
     let mut raw = raw;
-    raw.sources = vec![fasta.clone()];
+    // PAFtoALN resolves query names in the first source, target names in the second
+    raw.sources = if same {
+        vec![target]
+    } else {
+        vec![query, target]
+    };
     if settings.aligner == "wfmash" {
         trim_record_ends(&raw.path, &GapIndex::from_fastas(&raw.sources)?)?;
     }
@@ -1405,8 +1451,10 @@ fn fmt_g6(x: f64) -> String {
 
 /// One alignment job.
 pub struct AlignJob<'a> {
-    /// FASTA files with every sequence; several files are joined into one.
+    /// FASTA files with every sequence; several files are joined into one,
+    /// unless `pairs` is `PairRule::TargetQuery`.
     pub fastas: &'a [PathBuf],
+    pub pairs: PairRule,
     pub aligner: AlignerSettings,
     /// Pair selection; `WfmashDensity` sets wfmash's mapping density instead.
     pub sparsify: SparsificationStrategy,
@@ -1432,15 +1480,52 @@ pub struct JobReport {
     pub avg_seq_len: Option<u64>,
 }
 
-/// Pair selection and alignment of FASTA files: several files are joined
-/// into one, sequence pairs are selected per PanSN haplotype with
-/// `sparsify`, and the FASTA is aligned with itself.
+/// Write the records of `fastas` (plain or gzipped) to one plain FASTA, `out`.
+pub fn join_fastas(fastas: &[PathBuf], out: &Path) -> Result<()> {
+    let start = Instant::now();
+    if let Ok(target) = std::fs::canonicalize(out) {
+        for f in fastas {
+            ensure!(
+                std::fs::canonicalize(f)? != target,
+                "the joined FASTA {} would overwrite the input {}",
+                out.display(),
+                f.display()
+            );
+        }
+    }
+    let mut w = BufWriter::new(
+        std::fs::File::create(out).with_context(|| format!("cannot create {}", out.display()))?,
+    );
+    for_each_record(fastas, |name, seq| {
+        writeln!(w, ">{name}")?;
+        w.write_all(&seq)?;
+        writeln!(w)?;
+        Ok(())
+    })?;
+    w.flush()?;
+    log::info!(
+        "[sweepga::pipeline] {:.1}s joined {} FASTA file(s) into {} ({} bytes)",
+        start.elapsed().as_secs_f64(),
+        fastas.len(),
+        out.display(),
+        std::fs::metadata(out)?.len()
+    );
+    Ok(())
+}
+
+/// Pair selection and alignment of FASTA files.
 ///
-/// With several files, `joined` (when given) receives the joined FASTA and is
-/// kept: a .1aln refers to the FASTA of its sequences. Otherwise the joined
-/// FASTA is a temp file.
+/// `PairRule::All`: sequence pairs are selected per PanSN haplotype with
+/// `sparsify`, and the FASTA is aligned with itself. FastGA indexes one FASTA
+/// and wfmash one target, so several files are joined into one temp FASTA.
+/// With `joined`, the files (even a single one) are joined into that path
+/// instead, and it is kept: a .1aln refers to the FASTA of its sequences.
+///
+/// `PairRule::TargetQuery`: the second file (query) is aligned with the first
+/// (target), in place. The FASTA files aligned are `sources` of the alignments.
 pub fn align_fastas(
     fastas: &[PathBuf],
+    rule: PairRule,
     settings: &AlignerSettings,
     sparsify: &SparsificationStrategy,
     mash: &MashParams,
@@ -1456,56 +1541,65 @@ pub fn align_fastas(
             files.push(f);
         }
     }
-    // FastGA and wfmash align one FASTA with itself: join several files
-    let joined_temp = if files.len() > 1 {
-        let dir = settings
-            .temp_dir
-            .clone()
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let out = match joined {
-            Some(p) => tempfile::TempPath::try_from_path(p)?,
-            None => tempfile::Builder::new()
+    if rule == PairRule::TargetQuery {
+        ensure!(
+            files.len() == 2 && joined.is_none(),
+            "a target and a query FASTA are aligned in place: give two different files, {} given",
+            files.len()
+        );
+        ensure!(
+            matches!(
+                sparsify,
+                SparsificationStrategy::None | SparsificationStrategy::WfmashDensity(_)
+            ),
+            "--sparsify '{sparsify}' selects pairs of one FASTA: with a target and a query FASTA every target x query pair is aligned"
+        );
+    }
+    let joined_temp = match joined {
+        _ if rule == PairRule::TargetQuery => None,
+        Some(p) => {
+            join_fastas(&files, p)?;
+            Some(Err(std::fs::canonicalize(p)?))
+        }
+        None if files.len() > 1 => {
+            let dir = settings
+                .temp_dir
+                .clone()
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let out = tempfile::Builder::new()
                 .prefix(".sweepga-joined-")
                 .suffix(".fa")
                 .tempfile_in(&dir)?
-                .into_temp_path(),
-        };
-        let mut w = BufWriter::new(std::fs::File::create(&out)?);
-        for_each_record(&files, |name, seq| {
-            writeln!(w, ">{name}")?;
-            w.write_all(&seq)?;
-            writeln!(w)?;
-            Ok(())
-        })?;
-        w.flush()?;
-        drop(w);
-        log::info!(
-            "[sweepga::pipeline] joined {} FASTA files into {}",
-            files.len(),
-            out.display()
-        );
-        match joined {
-            Some(_) => {
-                let path = out.to_path_buf();
-                out.keep()?;
-                Some(Err(path))
-            }
-            None => Some(Ok(out)),
+                .into_temp_path();
+            join_fastas(&files, &out)?;
+            Some(Ok(out))
         }
-    } else {
-        None
+        None => None,
     };
     let fasta = match &joined_temp {
         None => files[0].clone(),
         Some(Ok(t)) => t.to_path_buf(),
         Some(Err(p)) => p.clone(),
     };
-    let set = read_sequence_set(std::slice::from_ref(&fasta))?;
+    let (target, query, pairs, set) = if rule == PairRule::TargetQuery {
+        let targets = read_sequence_set(&files[..1])?.names.len();
+        let set = read_sequence_set(&files)?;
+        let pairs: Vec<_> = (0..targets)
+            .flat_map(|t| (targets..set.names.len()).map(move |q| (t, q)))
+            .collect();
+        (&files[0], &files[1], pairs, set)
+    } else {
+        let set = read_sequence_set(std::slice::from_ref(&fasta))?;
+        let pairs = select_pairs(std::slice::from_ref(&fasta), &set, sparsify, mash)?;
+        (&fasta, &fasta, pairs, set)
+    };
     let haplotypes = set.haplotypes();
     let n = set.names.len();
-    let total_pairs = n * n.saturating_sub(1) / 2;
-    let pairs = select_pairs(std::slice::from_ref(&fasta), &set, sparsify, mash)?;
+    let total_pairs = match rule {
+        PairRule::All => n * n.saturating_sub(1) / 2,
+        PairRule::TargetQuery => pairs.len(),
+    };
     log::info!(
         "[sweepga::pipeline] {:.1}s {n} sequences, {haplotypes} haplotypes, average length {:?}; {sparsify} selected {} of {total_pairs} sequence pairs",
         start.elapsed().as_secs_f64(),
@@ -1513,7 +1607,7 @@ pub fn align_fastas(
         pairs.len()
     );
     let density = crate::orchestrator::resolve_wfmash_density(sparsify, haplotypes);
-    let mut raw = align(&fasta, &set, &pairs, settings, density)?;
+    let mut raw = align(target, query, &set, &pairs, settings, density)?;
     if let Some(Ok(t)) = joined_temp {
         raw.keep(t);
     }
@@ -1543,10 +1637,12 @@ pub fn run(job: &AlignJob) -> Result<JobReport> {
         job.output.display()
     );
     // A .1aln output refers to its FASTA: several input files are joined next to it
-    let joined = (job.format == AlignFormat::OneAln && job.fastas.len() > 1)
-        .then(|| job.output.with_extension("fa"));
+    let joined =
+        (job.format == AlignFormat::OneAln && job.pairs == PairRule::All && job.fastas.len() > 1)
+            .then(|| job.output.with_extension("fa"));
     let (raw, mut report) = align_fastas(
         job.fastas,
+        job.pairs,
         &job.aligner,
         &job.sparsify,
         &job.mash_params,
@@ -1604,6 +1700,19 @@ mod tests {
         );
         assert!(parse_filter_mode("0:1").is_err());
         assert!(parse_filter_mode("x:y").is_err());
+    }
+
+    #[test]
+    fn wfmash_mappings_follow_the_filter() {
+        use WfmashMappings as W;
+        let n = |mode: &str, no_filter: bool| W::from_filter(mode, no_filter).unwrap();
+        assert_eq!(n("1:1", true).resolve(45), Some(45));
+        assert_eq!(n("1:1", false).resolve(45), Some(1));
+        assert_eq!(n("many:many", false).resolve(45), Some(45));
+        assert_eq!(n("1:many", false), W::PerSequence);
+        assert_eq!(n("3:7", false), W::Fixed(7));
+        assert_eq!(W::Default.resolve(45), None);
+        assert!(W::from_filter("x:y", false).is_err());
     }
 
     #[test]
