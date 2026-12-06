@@ -200,8 +200,6 @@ pub struct AlignerSettings {
     pub batch_size: Option<usize>,
     /// Batch the alignment to keep temp files under this many bytes.
     pub max_disk: Option<u64>,
-    /// Compress FastGA indexes with zstd at this level.
-    pub zstd_level: Option<u32>,
     /// wfmash -n.
     pub wfmash_num_mappings: WfmashMappings,
 }
@@ -1023,7 +1021,6 @@ pub fn align(
         batch_bytes,
         &fasta_list,
         settings.num_threads,
-        settings.zstd_level.is_some(),
         false,
     )?;
     let batches = match (settings.batch_size, batch_bytes) {
@@ -1103,8 +1100,6 @@ pub fn align(
                 settings.num_threads,
                 settings.min_aln_length,
                 settings.temp_dir.clone(),
-                settings.zstd_level.is_some(),
-                settings.zstd_level.unwrap_or(3),
             )),
             other => bail!("unknown aligner '{other}': use fastga or wfmash"),
         };
@@ -1139,10 +1134,6 @@ pub fn align(
                     settings.num_threads,
                     settings.min_aln_length,
                     settings.temp_dir.clone(),
-                );
-                ensure!(
-                    settings.zstd_level.is_none(),
-                    "--zstd compresses the indexes of batched FastGA runs: give --batch-bytes, --batch-size or --max-disk with it"
                 );
                 // FastGA builds and removes its own GDB: the .1aln then refers to the FASTA
                 let aln = fastga.align_in_place_to_1aln(&query, &target)?;

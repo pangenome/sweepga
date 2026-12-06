@@ -11,7 +11,6 @@ Created by `FastGAIntegration::create_gdb_only()` and `create_index_only()` (`sr
 | `<base>.1gdb` | `prepare_gdb()` | Genome database (sequence storage) | ~1x input FASTA |
 | `<base>.gix` | `create_index()` | K-mer index header | Small |
 | `.<base>.ktab.<N>` | `create_index()` | K-mer frequency tables (per-thread) | **Largest** (~3-8x input) |
-| `.<base>.ktab.<N>.zst` | `compress_index()` | Zstd-compressed ktab (optional, `--zstd`) | ~0.5x uncompressed |
 | `.<base>.bps` | `prepare_gdb()` | Base-pair sequence data | ~1x input FASTA |
 
 The **ktab files are the dominant disk consumer** -- one per thread, each storing k-mer frequency tables for the entire genome database. With 8 threads and a 100MB genome, expect ~800MB of ktab files.
@@ -201,7 +200,6 @@ Peak total:        ~389 MB
 | N_genomes (batched) | Sub-linear: only one batch's index at a time |
 | batch_size | Controls peak: larger batches = larger index per target |
 | N_threads | Linear: one ktab file per thread |
-| --zstd | ~2x reduction in ktab files on disk |
 | Genome size | Linear: all intermediate files scale with sequence size |
 | N_batches^2 | Total alignments = N_batches^2 (all-pairs), cumulative I/O |
 
@@ -223,7 +221,6 @@ fn estimate_peak_disk(
     n_genomes: usize,
     batch_max_bp: Option<u64>,
     n_threads: usize,
-    zstd_compress: bool,
 ) -> u64 {
     let (n_batches, max_batch_bp) = if let Some(max_bp) = batch_max_bp {
         let n = (total_sequence_bp + max_bp - 1) / max_bp;
@@ -234,11 +231,10 @@ fn estimate_peak_disk(
 
     let gdb_factor = 2.0;   // .1gdb + .bps
     let ktab_per_thread = 1.0;  // each ktab ~= sequence size
-    let zstd_factor = if zstd_compress { 0.5 } else { 1.0 };
 
     let batch_fastas = total_sequence_bp;  // copies of input
     let all_gdbs = (total_sequence_bp as f64 * gdb_factor) as u64;
-    let one_index = (max_batch_bp as f64 * ktab_per_thread * n_threads as f64 * zstd_factor) as u64;
+    let one_index = (max_batch_bp as f64 * ktab_per_thread * n_threads as f64) as u64;
     let paf_estimate = total_sequence_bp / 10;  // rough upper bound
 
     batch_fastas + all_gdbs + one_index + paf_estimate

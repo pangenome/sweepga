@@ -1044,7 +1044,6 @@ fn process_agc_archive(
         &genome_sizes,
         sizes.len(),
         args.threads,
-        args.aln.zstd_compress,
         args.quiet,
     )?;
 
@@ -1645,13 +1644,6 @@ fn process_agc_pairs(
                 let target_gdb = fastga.create_gdb_only(&target_fasta)?;
                 fastga.create_index_only(&target_gdb)?;
 
-                if args.aln.zstd_compress {
-                    fastga_integration::FastGAIntegration::compress_index(
-                        &target_gdb,
-                        args.aln.zstd_level,
-                    )?;
-                }
-
                 let paf_bytes = aligner.align_direct_paf(&query_fasta, &target_fasta)?;
                 let line_count = paf_bytes.iter().filter(|&&b| b == b'\n').count();
                 total_alignments += line_count;
@@ -1809,14 +1801,6 @@ fn process_agc_batched(
             log::info!("[batch] Building index for batch {}...", i + 1);
         }
         fastga.create_index_only(&gdb_bases[i])?;
-
-        // Compress if requested
-        if args.aln.zstd_compress {
-            fastga_integration::FastGAIntegration::compress_index(
-                &gdb_bases[i],
-                args.aln.zstd_level,
-            )?;
-        }
 
         for j in 0..num_batches {
             if !args.quiet {
@@ -2524,7 +2508,6 @@ fn aligner_settings(
             args.aln.batch_size
         },
         max_disk: args.aln.max_disk,
-        zstd_level: args.aln.zstd_compress.then_some(args.aln.zstd_level),
         wfmash_num_mappings: align_pipeline::WfmashMappings::Default,
     })
 }

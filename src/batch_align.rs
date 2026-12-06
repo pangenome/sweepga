@@ -78,8 +78,6 @@ pub trait BatchAligner {
 pub struct FastGABatchAligner {
     fastga: crate::fastga_integration::FastGAIntegration,
     gdb_bases: std::cell::RefCell<Vec<String>>,
-    zstd_compress: bool,
-    zstd_level: u32,
 }
 
 impl FastGABatchAligner {
@@ -88,8 +86,6 @@ impl FastGABatchAligner {
         threads: usize,
         min_alignment_length: u64,
         tempdir: Option<String>,
-        zstd_compress: bool,
-        zstd_level: u32,
     ) -> Self {
         Self {
             fastga: crate::fastga_integration::FastGAIntegration::new(
@@ -99,8 +95,6 @@ impl FastGABatchAligner {
                 tempdir,
             ),
             gdb_bases: std::cell::RefCell::new(Vec::new()),
-            zstd_compress,
-            zstd_level,
         }
     }
 }
@@ -135,13 +129,6 @@ impl BatchAligner for FastGABatchAligner {
             .unwrap_or(std::path::Path::new("."));
         let index_size = crate::disk_usage::scan_fastga_index_files(index_dir).unwrap_or(0);
         crate::disk_usage::add_bytes(index_size);
-
-        if self.zstd_compress {
-            crate::fastga_integration::FastGAIntegration::compress_index(
-                &gdb_bases[batch_idx],
-                self.zstd_level,
-            )?;
-        }
         Ok(())
     }
 
@@ -612,14 +599,12 @@ pub fn compute_batch_bp_from_budget(
     total_bp: u64,
     genome_sizes: &[u64],
     n_threads: usize,
-    zstd: bool,
     disk_budget: u64,
 ) -> Option<u64> {
-    let zstd_factor: f64 = if zstd { 0.5 } else { 1.0 };
     let paf_reserve = total_bp / 10;
 
     let fixed_overhead = (total_bp as f64 * (1.0 + GDB_FACTOR)) as u64 + paf_reserve;
-    let index_factor = n_threads as f64 * KTAB_PER_THREAD * zstd_factor;
+    let index_factor = n_threads as f64 * KTAB_PER_THREAD;
 
     let largest_genome = genome_sizes.iter().copied().max().unwrap_or(0);
 
@@ -642,10 +627,8 @@ pub fn estimate_peak_disk(
     _n_genomes: usize,
     batch_bp: Option<u64>,
     n_threads: usize,
-    zstd: bool,
 ) -> u64 {
-    let zstd_factor: f64 = if zstd { 0.5 } else { 1.0 };
-    let index_factor = n_threads as f64 * KTAB_PER_THREAD * zstd_factor;
+    let index_factor = n_threads as f64 * KTAB_PER_THREAD;
     let paf_reserve = total_bp / 10;
     let fixed = (total_bp as f64 * (1.0 + GDB_FACTOR)) as u64 + paf_reserve;
     let index_bp = batch_bp.unwrap_or(total_bp);
@@ -663,7 +646,6 @@ pub fn resolve_batch_bytes_from_sizes(
     genome_sizes: &[u64],
     n_genomes: usize,
     n_threads: usize,
-    zstd: bool,
     quiet: bool,
 ) -> Result<Option<u64>> {
     match (max_disk, batch_bytes) {
@@ -679,20 +661,18 @@ pub fn resolve_batch_bytes_from_sizes(
 
             let total_bp: u64 = genome_sizes.iter().sum();
             let max_batch_bp =
-                compute_batch_bp_from_budget(total_bp, genome_sizes, n_threads, zstd, budget);
+                compute_batch_bp_from_budget(total_bp, genome_sizes, n_threads, budget);
 
             match max_batch_bp {
                 None => {
                     let largest = genome_sizes.iter().copied().max().unwrap_or(0);
-                    let zstd_factor: f64 = if zstd { 0.5 } else { 1.0 };
                     let min_budget = (total_bp as f64 * (1.0 + GDB_FACTOR)) as u64
                         + total_bp / 10
-                        + (largest as f64 * n_threads as f64 * KTAB_PER_THREAD * zstd_factor)
-                            as u64;
+                        + (largest as f64 * n_threads as f64 * KTAB_PER_THREAD) as u64;
                     anyhow::bail!(
                         "Disk budget {} is too small for input data.\n\
                          Minimum budget: ~{}.\n\
-                         Suggestions: increase --max-disk to at least {}, or use --zstd to halve index size.",
+                         Suggestion: increase --max-disk to at least {}.",
                         format_bytes(budget),
                         format_bytes(min_budget),
                         format_bytes(min_budget),
@@ -700,7 +680,7 @@ pub fn resolve_batch_bytes_from_sizes(
                 }
                 Some(bp) => {
                     let estimated_peak =
-                        estimate_peak_disk(total_bp, n_genomes, Some(bp), n_threads, zstd);
+                        estimate_peak_disk(total_bp, n_genomes, Some(bp), n_threads);
                     let n_batches = if bp >= total_bp {
                         1
                     } else {
@@ -765,20 +745,11 @@ pub fn resolve_batch_bytes(
     batch_bytes: Option<u64>,
     fasta_files: &[String],
     n_threads: usize,
-    zstd: bool,
     quiet: bool,
 ) -> Result<Option<u64>> {
     if max_disk.is_none() {
         // Fast path: nothing to compute if no budget was set.
-        return resolve_batch_bytes_from_sizes(
-            max_disk,
-            batch_bytes,
-            &[],
-            0,
-            n_threads,
-            zstd,
-            quiet,
-        );
+        return resolve_batch_bytes_from_sizes(max_disk, batch_bytes, &[], 0, n_threads, quiet);
     }
     let genomes = parse_genome_sizes(fasta_files)?;
     let genome_sizes: Vec<u64> = genomes.iter().map(|g| g.total_bp).collect();
@@ -788,13 +759,12 @@ pub fn resolve_batch_bytes(
         &genome_sizes,
         genomes.len(),
         n_threads,
-        zstd,
         quiet,
     )
 }
 
 /// Configuration for batch alignment. The aligner's own parameters
-/// (threads, k-mer frequency, block length, zstd) live on the
+/// (threads, k-mer frequency, block length) live on the
 /// `BatchAligner` instance passed alongside this config; this struct
 /// only carries the orchestration-level knobs that the batch runner
 /// itself consumes.
@@ -1048,7 +1018,7 @@ pub fn run_batch_alignment_with_budget(
                 RestartReason::BudgetExceeded => {
                     anyhow::bail!(
                         "Exceeded max restarts ({}) while trying to fit within disk budget {}. \
-                         Use --zstd to halve index size or increase --max-disk.",
+                         Increase --max-disk.",
                         MAX_RESTARTS,
                         format_bytes(disk_budget),
                     );
@@ -1073,7 +1043,7 @@ pub fn run_batch_alignment_with_budget(
             if old_batch_bp == largest_genome {
                 anyhow::bail!(
                     "Cannot reduce batch size below largest genome ({}). \
-                     Use --zstd or increase --max-disk.",
+                     Increase --max-disk.",
                     format_bytes(largest_genome),
                 );
             }
@@ -1685,14 +1655,13 @@ mod tests {
 
     #[test]
     fn test_batch_size_from_budget() {
-        // 8 yeast genomes, ~12M bp each, 8 threads, no zstd
+        // 8 yeast genomes, ~12M bp each, 8 threads
         let total_bp = 96_000_000u64;
         let genome_sizes = vec![12_000_000u64; 8];
         let n_threads = 8;
 
         // With 2 GB budget → should need no batching (all fits)
-        let bp =
-            compute_batch_bp_from_budget(total_bp, &genome_sizes, n_threads, false, 2_000_000_000);
+        let bp = compute_batch_bp_from_budget(total_bp, &genome_sizes, n_threads, 2_000_000_000);
         assert!(bp.is_some());
         assert!(
             bp.unwrap() >= total_bp,
@@ -1701,8 +1670,7 @@ mod tests {
         );
 
         // With 500 MB budget → should produce batches
-        let bp =
-            compute_batch_bp_from_budget(total_bp, &genome_sizes, n_threads, false, 500_000_000);
+        let bp = compute_batch_bp_from_budget(total_bp, &genome_sizes, n_threads, 500_000_000);
         assert!(bp.is_some());
         let bp_val = bp.unwrap();
         assert!(bp_val < total_bp, "Expected < total_bp, got {}", bp_val);
@@ -1711,15 +1679,6 @@ mod tests {
             "Expected >= largest genome, got {}",
             bp_val
         );
-
-        // With zstd → more room (halved index), so batch_bp should be larger
-        let bp_no_zstd =
-            compute_batch_bp_from_budget(total_bp, &genome_sizes, n_threads, false, 500_000_000)
-                .unwrap();
-        let bp_zstd =
-            compute_batch_bp_from_budget(total_bp, &genome_sizes, n_threads, true, 500_000_000)
-                .unwrap();
-        assert!(bp_zstd >= bp_no_zstd, "zstd should allow larger batches");
     }
 
     #[test]
@@ -1730,7 +1689,7 @@ mod tests {
         // min index = 12M * 8 threads = 96M
         // minimum total = ~394M
         // 10M is way too small
-        let bp = compute_batch_bp_from_budget(total_bp, &genome_sizes, 8, false, 10_000_000);
+        let bp = compute_batch_bp_from_budget(total_bp, &genome_sizes, 8, 10_000_000);
         assert!(
             bp.is_none(),
             "Should return None for impossibly small budget"
@@ -1804,24 +1763,15 @@ mod tests {
     fn test_estimate_peak_disk() {
         let total_bp = 96_000_000u64;
         // No batching: index covers all genomes
-        let peak_no_batch = estimate_peak_disk(total_bp, 8, None, 8, false);
+        let peak_no_batch = estimate_peak_disk(total_bp, 8, None, 8);
         // With batching: index covers only one batch
-        let peak_batched = estimate_peak_disk(total_bp, 8, Some(24_000_000), 8, false);
+        let peak_batched = estimate_peak_disk(total_bp, 8, Some(24_000_000), 8);
 
         assert!(
             peak_batched < peak_no_batch,
             "Batched peak {} should be less than unbatched peak {}",
             peak_batched,
             peak_no_batch
-        );
-
-        // Zstd should reduce peak
-        let peak_zstd = estimate_peak_disk(total_bp, 8, Some(24_000_000), 8, true);
-        assert!(
-            peak_zstd < peak_batched,
-            "Zstd peak {} should be less than non-zstd peak {}",
-            peak_zstd,
-            peak_batched
         );
     }
 }
