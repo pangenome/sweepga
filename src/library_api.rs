@@ -152,7 +152,7 @@ pub fn aligner_settings_from_align_cfg(cfg: &SweepgaAlignConfig) -> Result<Align
         batch_size: None,
         max_disk: None,
         zstd_level: None,
-        wfmash_num_mappings: WfmashMappings::from_filter(&cfg.num_mappings, cfg.no_filter)?,
+        wfmash_num_mappings: WfmashMappings::from_filter(&cfg.num_mappings)?,
     })
 }
 
