@@ -68,9 +68,10 @@ fn fastga_indexes_in_temp_dir_and_concurrent_runs_agree() {
     let paf = |f: &str| std::fs::read_to_string(dir.path().join(f)).unwrap();
     assert!(paf("1.paf").lines().count() > 0, "no alignments");
     assert_eq!(paf("1.paf"), paf("2.paf"), "concurrent runs differ");
+    // sweepga's own all.fa.fai (sequence lengths) is the only file added next to the input
     assert_eq!(
         ls(&dir.path().join("in")),
-        ["A.fa", "B.fa", "C.fa", "all.fa"]
+        ["A.fa", "B.fa", "C.fa", "all.fa", "all.fa.fai"]
     );
     assert_eq!(ls(&dir.path().join("tmp")), Vec::<String>::new());
 }
