@@ -84,6 +84,7 @@ jobs:
             --test test_scoring_ranking \
             --test test_synthetic_simple \
             --test test_target_query \
+            --test test_temp_files \
             --test test_working_integration \
             --test unit_tests \
             -- --test-threads=1

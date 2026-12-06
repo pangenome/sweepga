@@ -209,29 +209,26 @@ pub struct AlignerSettings {
 /// wfmash -n, the mappings kept per query segment and target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WfmashMappings {
-    /// wfmash's default.
+    /// wfmash's default (1).
     Default,
     Fixed(usize),
-    /// One per input sequence: no limit before the filter.
-    PerSequence,
 }
 
 impl WfmashMappings {
-    /// -n for the filter's n:m-best `num_mappings`: the larger side, or no
-    /// limit when a side is unbounded or the filter is off.
-    pub fn from_filter(num_mappings: &str, no_filter: bool) -> Result<Self> {
+    /// -n for the filter's n:m-best `num_mappings`: the larger side when both
+    /// sides are bounded, else wfmash's default.
+    pub fn from_filter(num_mappings: &str) -> Result<Self> {
         let (_, q, t) = parse_filter_mode(num_mappings).context("--num-mappings")?;
-        Ok(match (no_filter, q, t) {
-            (false, Some(q), Some(t)) => Self::Fixed(q.max(t)),
-            _ => Self::PerSequence,
+        Ok(match (q, t) {
+            (Some(q), Some(t)) => Self::Fixed(q.max(t)),
+            _ => Self::Default,
         })
     }
 
-    fn resolve(self, sequences: usize) -> Option<usize> {
+    fn resolve(self) -> Option<usize> {
         match self {
             Self::Default => None,
             Self::Fixed(n) => Some(n),
-            Self::PerSequence => Some(sequences.max(1)),
         }
     }
 }
@@ -1050,7 +1047,7 @@ pub fn align(
         settings.kmer_frequency_multiplier,
         set.haplotypes(),
     );
-    let wfmash_num_mappings = settings.wfmash_num_mappings.resolve(n);
+    let wfmash_num_mappings = settings.wfmash_num_mappings.resolve();
     log::info!(
         "[sweepga::pipeline] align {} with {} by {}: {} of {total} sequence pairs, {} batch(es), threads {}, k-mer frequency {}, min length {}, map identity {:?}, wfmash -n {:?}, density {:?}",
         query.display(),
@@ -1573,13 +1570,15 @@ pub fn align_fastas(
                 .tempfile_in(&dir)?
                 .into_temp_path();
             join_fastas(&files, &out)?;
-            Some(Ok(out))
+            // wfmash indexes the joined FASTA in <joined>.fai: removed with it
+            let fai = tempfile::TempPath::try_from_path(format!("{}.fai", out.display()))?;
+            Some(Ok([out, fai]))
         }
         None => None,
     };
     let fasta = match &joined_temp {
         None => files[0].clone(),
-        Some(Ok(t)) => t.to_path_buf(),
+        Some(Ok([t, _])) => t.to_path_buf(),
         Some(Err(p)) => p.clone(),
     };
     let (target, query, pairs, set) = if rule == PairRule::TargetQuery {
@@ -1608,8 +1607,8 @@ pub fn align_fastas(
     );
     let density = crate::orchestrator::resolve_wfmash_density(sparsify, haplotypes);
     let mut raw = align(target, query, &set, &pairs, settings, density)?;
-    if let Some(Ok(t)) = joined_temp {
-        raw.keep(t);
+    if let Some(Ok(temps)) = joined_temp {
+        temps.into_iter().for_each(|t| raw.keep(t));
     }
     let report = JobReport {
         sequences: n,
@@ -1705,14 +1704,12 @@ mod tests {
     #[test]
     fn wfmash_mappings_follow_the_filter() {
         use WfmashMappings as W;
-        let n = |mode: &str, no_filter: bool| W::from_filter(mode, no_filter).unwrap();
-        assert_eq!(n("1:1", true).resolve(45), Some(45));
-        assert_eq!(n("1:1", false).resolve(45), Some(1));
-        assert_eq!(n("many:many", false).resolve(45), Some(45));
-        assert_eq!(n("1:many", false), W::PerSequence);
-        assert_eq!(n("3:7", false), W::Fixed(7));
-        assert_eq!(W::Default.resolve(45), None);
-        assert!(W::from_filter("x:y", false).is_err());
+        let n = |mode: &str| W::from_filter(mode).unwrap().resolve();
+        assert_eq!(n("1:1"), Some(1));
+        assert_eq!(n("3:7"), Some(7));
+        assert_eq!(n("many:many"), None);
+        assert_eq!(n("1:many"), None);
+        assert!(W::from_filter("x:y").is_err());
     }
 
     #[test]
