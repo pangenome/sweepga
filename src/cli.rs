@@ -189,14 +189,6 @@ pub struct AlnArgs {
            help_heading = "Alignment options")]
     pub max_disk: Option<u64>,
 
-    /// Compress k-mer index with zstd for ~2x disk savings and faster I/O
-    #[clap(long = "zstd", help_heading = "Alignment options")]
-    pub zstd_compress: bool,
-
-    /// Zstd compression level (1-19, higher = smaller files but slower). Default: 3
-    #[clap(long = "zstd-level", default_value = "3", help_heading = "Alignment options")]
-    pub zstd_level: u32,
-
     // ========================================================================
     // Basic Filtering
     // ========================================================================

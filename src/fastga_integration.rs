@@ -342,61 +342,6 @@ impl FastGAIntegration {
         }
     }
 
-    /// Compress ktab index files using zstd seekable format
-    /// This reduces disk usage by ~2x and can improve I/O performance
-    /// Level: 1-19 (higher = smaller files but slower compression)
-    pub fn compress_index(gdb_base: &str, level: u32) -> Result<()> {
-        use std::process::Command;
-
-        // Get the bin directory from FASTGA_BIN_DIR or PATH
-        let gixpack_path = std::env::var("FASTGA_BIN_DIR")
-            .map(|dir| format!("{}/GIXpack", dir))
-            .unwrap_or_else(|_| "GIXpack".to_string());
-
-        log::info!("[FastGA] Compressing index with zstd (level {level})...");
-
-        let output = Command::new(&gixpack_path)
-            .arg(format!("-l{}", level))
-            .arg(gdb_base)
-            .output()
-            .with_context(|| format!("Failed to run GIXpack: {}", gixpack_path))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("GIXpack failed: {}", stderr);
-        }
-
-        // Remove uncompressed ktab files after successful compression
-        let gix_path = format!("{}.gix", gdb_base);
-        if let Ok(gix_file) = std::fs::File::open(&gix_path) {
-            use std::io::Read;
-            let mut header = [0u8; 8];
-            let mut gix_reader = std::io::BufReader::new(gix_file);
-            if gix_reader.read_exact(&mut header).is_ok() {
-                let nthreads = i32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-                for p in 1..=nthreads {
-                    let ktab_path = format!(
-                        ".{}.ktab.{}",
-                        std::path::Path::new(gdb_base)
-                            .file_name()
-                            .unwrap()
-                            .to_str()
-                            .unwrap(),
-                        p
-                    );
-                    let full_path = std::path::Path::new(gdb_base)
-                        .parent()
-                        .map(|p| p.join(&ktab_path))
-                        .unwrap_or_else(|| std::path::PathBuf::from(&ktab_path));
-                    let _ = std::fs::remove_file(full_path);
-                }
-            }
-        }
-
-        log::info!("[FastGA] Index compression complete");
-        Ok(())
-    }
-
     /// Run FastGA alignment with PAF output including CIGAR strings
     /// Uses .1aln intermediate format and ALNtoPAF -x for proper CIGAR generation
     pub fn align_direct_paf(&self, queries: &Path, targets: &Path) -> Result<Vec<u8>> {
@@ -498,7 +443,7 @@ impl FastGAIntegration {
         Ok(output.stdout)
     }
 
-    /// Clean up GIX index files only (.gix, .ktab.*, .ktab.*.zst) for a given base path
+    /// Clean up GIX index files only (.gix, .ktab.*) for a given base path
     /// Keeps .1gdb and .bps files which are needed for sequence name lookups
     /// This frees most disk space while preserving ability to query
     pub fn cleanup_index(gdb_base: &str) -> Result<()> {
@@ -516,12 +461,10 @@ impl FastGAIntegration {
             let mut gix_reader = std::io::BufReader::new(gix_file);
             if gix_reader.read_exact(&mut header).is_ok() {
                 let nthreads = i32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-                // Remove .ktab.* and .ktab.*.zst files (the big ones)
+                // Remove .ktab.* files (the big ones)
                 for p in 1..=nthreads {
                     let ktab_path = parent.join(format!(".{}.ktab.{}", base_name, p));
-                    let ktab_zst_path = parent.join(format!(".{}.ktab.{}.zst", base_name, p));
                     let _ = std::fs::remove_file(&ktab_path);
-                    let _ = std::fs::remove_file(&ktab_zst_path);
                 }
             }
         }
