@@ -749,14 +749,7 @@ pub fn resolve_batch_bytes(
 ) -> Result<Option<u64>> {
     if max_disk.is_none() {
         // Fast path: nothing to compute if no budget was set.
-        return resolve_batch_bytes_from_sizes(
-            max_disk,
-            batch_bytes,
-            &[],
-            0,
-            n_threads,
-            quiet,
-        );
+        return resolve_batch_bytes_from_sizes(max_disk, batch_bytes, &[], 0, n_threads, quiet);
     }
     let genomes = parse_genome_sizes(fasta_files)?;
     let genome_sizes: Vec<u64> = genomes.iter().map(|g| g.total_bp).collect();
@@ -1668,8 +1661,7 @@ mod tests {
         let n_threads = 8;
 
         // With 2 GB budget → should need no batching (all fits)
-        let bp =
-            compute_batch_bp_from_budget(total_bp, &genome_sizes, n_threads, 2_000_000_000);
+        let bp = compute_batch_bp_from_budget(total_bp, &genome_sizes, n_threads, 2_000_000_000);
         assert!(bp.is_some());
         assert!(
             bp.unwrap() >= total_bp,
@@ -1678,8 +1670,7 @@ mod tests {
         );
 
         // With 500 MB budget → should produce batches
-        let bp =
-            compute_batch_bp_from_budget(total_bp, &genome_sizes, n_threads, 500_000_000);
+        let bp = compute_batch_bp_from_budget(total_bp, &genome_sizes, n_threads, 500_000_000);
         assert!(bp.is_some());
         let bp_val = bp.unwrap();
         assert!(bp_val < total_bp, "Expected < total_bp, got {}", bp_val);
