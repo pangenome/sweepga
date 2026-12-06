@@ -1136,7 +1136,7 @@ pub fn align(
     let mut raw = raw;
     raw.sources = vec![fasta.clone()];
     if settings.aligner == "wfmash" {
-        trim_terminal_deletions(&raw.path)?;
+        trim_record_ends(&raw.path, &GapIndex::from_fastas(&raw.sources)?)?;
     }
     log::info!(
         "[sweepga::pipeline] {:.1}s {} wrote {} {} records",
@@ -1148,103 +1148,208 @@ pub fn align(
     Ok(raw)
 }
 
-/// Trim terminal deletions from wfmash PAF records, in place.
+/// Runs of N of each sequence. FastGA's GDB, and so PAFtoALN, splits
+/// sequences into contigs at every run of N (n): a .1aln has no bases there.
+pub struct GapIndex(HashMap<String, Vec<(u64, u64)>>);
+
+impl GapIndex {
+    pub fn from_fastas(fastas: &[PathBuf]) -> Result<Self> {
+        let mut map = HashMap::new();
+        for_each_record(fastas, |name, seq| {
+            let mut runs: Vec<(u64, u64)> = Vec::new();
+            for (i, b) in seq.iter().enumerate() {
+                if matches!(b, b'N' | b'n') {
+                    match runs.last_mut() {
+                        Some(r) if r.1 == i as u64 => r.1 += 1,
+                        _ => runs.push((i as u64, i as u64 + 1)),
+                    }
+                }
+            }
+            ensure!(
+                map.insert(name.clone(), runs).is_none(),
+                "duplicate sequence name {name}"
+            );
+            Ok(())
+        })?;
+        Ok(Self(map))
+    }
+
+    fn is_gap(&self, name: &str, pos: u64) -> Result<bool> {
+        let runs = self
+            .0
+            .get(name)
+            .with_context(|| format!("sequence {name} is not in the FASTA input"))?;
+        let i = runs.partition_point(|r| r.1 <= pos);
+        Ok(i < runs.len() && runs[i].0 <= pos)
+    }
+}
+
+/// What trimming did to one PAF record.
+#[derive(Debug, PartialEq)]
+enum Trim {
+    Unchanged,
+    /// New line, deleted bp cut, alignment columns cut in N-runs
+    Trimmed(String, u64, u64),
+    /// No aligned base pair outside N-runs is left
+    Empty,
+}
+
+/// Trim the ends of wfmash PAF records that a .1aln cannot hold, in place.
 ///
-/// wfmash patches alignment ends with indels to reach the mapping ends. A
-/// deletion at an alignment end has no query base, so a .1aln trace (indexed
-/// by query positions, one byte of target span per interval) cannot hold a
-/// long one. Every output format gets the same records, so the terminal indel
-/// run is cut back to its innermost deletion in the native PAF, before the
-/// filter: the alignment then starts and ends where .1aln can, keeping every
-/// aligned base pair and terminal insertions. Coordinates, block length,
-/// MAPQ, gi:f and bi:f are recomputed from the CIGAR as wfmash computes them.
-pub fn trim_terminal_deletions(paf: &Path) -> Result<usize> {
+/// Every output format gets the same records, so the native PAF is trimmed
+/// before the filter, where .1aln can start and end an alignment:
+/// - Columns in N-runs go: a .1aln aligns contigs, and N-runs are gaps between them.
+/// - The terminal indel run is cut back to its innermost deletion. wfmash
+///   patches alignment ends with indels to reach the mapping ends. A deletion
+///   at an alignment end has no query base, so a .1aln trace (indexed by query
+///   positions, one byte of target span per interval) cannot hold a long one.
+///
+/// Every other aligned base pair and terminal insertions stay. Records with
+/// no aligned base pair outside N-runs are dropped. Coordinates, block
+/// length, MAPQ, gi:f and bi:f are recomputed from the CIGAR as wfmash
+/// computes them.
+pub fn trim_record_ends(paf: &Path, gaps: &GapIndex) -> Result<usize> {
     let text =
         std::fs::read_to_string(paf).with_context(|| format!("cannot read {}", paf.display()))?;
     let mut out = String::with_capacity(text.len());
-    let (mut trimmed, mut bp) = (0usize, 0u64);
+    let (mut trimmed, mut dropped, mut del_bp, mut gap_cols) = (0usize, 0usize, 0u64, 0u64);
     for line in text.lines() {
-        match trim_record(line)? {
-            Some((l, d)) => {
+        match trim_record(line, gaps)? {
+            Trim::Unchanged => out.push_str(line),
+            Trim::Trimmed(l, d, g) => {
                 out.push_str(&l);
                 trimmed += 1;
-                bp += d;
+                del_bp += d;
+                gap_cols += g;
             }
-            None => out.push_str(line),
+            Trim::Empty => {
+                dropped += 1;
+                continue;
+            }
         }
         out.push('\n');
     }
     std::fs::write(paf, out).with_context(|| format!("cannot write {}", paf.display()))?;
     log::info!(
-        "[sweepga::pipeline] trimmed terminal deletions from {trimmed} of {} wfmash records ({bp} deleted bp)",
+        "[sweepga::pipeline] trimmed the ends of {trimmed} of {} wfmash records: {del_bp} terminal deleted bp, {gap_cols} alignment columns in N-runs; dropped {dropped} records aligned only in N-runs",
         text.lines().count()
     );
     Ok(trimmed)
 }
 
-/// `line` with its terminal deletions trimmed, and the deleted bp removed,
-/// or `None` when it ends on no deletion.
-fn trim_record(line: &str) -> Result<Option<(String, u64)>> {
+fn trim_record(line: &str, gaps: &GapIndex) -> Result<Trim> {
     let mut f: Vec<String> = line.split('\t').map(str::to_string).collect();
     let Some(cg) = f.iter().position(|t| t.starts_with("cg:Z:")) else {
-        return Ok(None);
+        return Ok(Trim::Unchanged);
     };
-    let mut ops = Vec::new();
+    let mut ops = std::collections::VecDeque::new();
     let mut n = 0u64;
     for c in f[cg][5..].bytes() {
         if c.is_ascii_digit() {
             n = n * 10 + (c - b'0') as u64;
         } else {
-            ops.push((n, c));
+            ensure!(
+                matches!(c, b'=' | b'X' | b'I' | b'D'),
+                "CIGAR op {}, wfmash writes =/X/I/D: {line}",
+                c as char
+            );
+            ops.push_back((n, c));
             n = 0;
         }
     }
-    // Innermost deletion of the terminal indel run of `ops` (read in order)
-    let cut = |ops: &mut dyn Iterator<Item = &(u64, u8)>| -> usize {
-        let mut last_d = 0;
-        for (i, &(_, op)) in ops.enumerate() {
-            match op {
-                b'D' => last_d = i + 1,
-                b'I' => {}
-                _ => break,
-            }
-        }
-        last_d
-    };
-    let head = cut(&mut ops.iter());
-    let tail = cut(&mut ops.iter().rev());
-    if head == 0 && tail == 0 {
-        return Ok(None);
-    }
-    ensure!(
-        head + tail < ops.len(),
-        "alignment without aligned bases: {line}"
-    );
-    let sum = |r: &[(u64, u8)], op: u8| r.iter().filter(|o| o.1 == op).map(|o| o.0).sum::<u64>();
-    let (h, t) = (&ops[..head], &ops[ops.len() - tail..]);
-    let (hi, hd, ti, td) = (sum(h, b'I'), sum(h, b'D'), sum(t, b'I'), sum(t, b'D'));
-    let ops = &ops[head..ops.len() - tail];
-    let num = |f: &[String], i: usize| -> Result<u64> {
+    let num = |i: usize| -> Result<u64> {
         f[i].parse()
             .with_context(|| format!("bad PAF field {} in: {line}", i + 1))
     };
-    // CIGAR runs along the target; on '-' its start is the query end
-    let (qs_cut, qe_cut) = if f[4] == "-" { (ti, hi) } else { (hi, ti) };
-    f[2] = (num(&f, 2)? + qs_cut).to_string();
-    f[3] = (num(&f, 3)? - qe_cut).to_string();
-    f[7] = (num(&f, 7)? + hd).to_string();
-    f[8] = (num(&f, 8)? - td).to_string();
+    let (qs, qe, ts, te) = (num(2)?, num(3)?, num(7)?, num(8)?);
+    let rev = f[4] == "-";
+    // Query and target bp cut at the CIGAR front and back. The CIGAR runs
+    // along the target; on '-' its front is the query end.
+    let mut used = [(0u64, 0u64); 2];
+    let (mut del_bp, mut gap_cols) = (0u64, 0u64);
+    for (e, front) in [(0usize, true), (1, false)] {
+        loop {
+            // Columns in N-runs
+            while let Some(&(len, op)) = if front { ops.front() } else { ops.back() } {
+                let (uq, ut) = used[e];
+                let q = if front != rev { qs + uq } else { qe - 1 - uq };
+                let t = if front { ts + ut } else { te - 1 - ut };
+                let gap = match op {
+                    b'I' => gaps.is_gap(&f[0], q)?,
+                    b'D' => gaps.is_gap(&f[5], t)?,
+                    _ => gaps.is_gap(&f[0], q)? || gaps.is_gap(&f[5], t)?,
+                };
+                if !gap {
+                    break;
+                }
+                let end = if front {
+                    ops.front_mut()
+                } else {
+                    ops.back_mut()
+                }
+                .unwrap();
+                end.0 -= 1;
+                if len == 1 {
+                    if front {
+                        ops.pop_front()
+                    } else {
+                        ops.pop_back()
+                    };
+                }
+                used[e].0 += (op != b'D') as u64;
+                used[e].1 += (op != b'I') as u64;
+                gap_cols += 1;
+            }
+            // Terminal indel run, up to its innermost deletion
+            let run: Vec<(u64, u8)> = if front {
+                ops.iter()
+                    .copied()
+                    .take_while(|o| matches!(o.1, b'I' | b'D'))
+                    .collect()
+            } else {
+                ops.iter()
+                    .rev()
+                    .copied()
+                    .take_while(|o| matches!(o.1, b'I' | b'D'))
+                    .collect()
+            };
+            let cut = run.iter().rposition(|o| o.1 == b'D').map_or(0, |i| i + 1);
+            if cut == 0 {
+                break;
+            }
+            for &(len, op) in &run[..cut] {
+                if front {
+                    ops.pop_front()
+                } else {
+                    ops.pop_back()
+                };
+                if op == b'D' {
+                    used[e].1 += len;
+                    del_bp += len;
+                } else {
+                    used[e].0 += len;
+                }
+            }
+        }
+    }
+    if used == [(0, 0); 2] {
+        return Ok(Trim::Unchanged);
+    }
+    let sum = |op: u8| ops.iter().filter(|o| o.1 == op).map(|o| o.0).sum::<u64>();
     let count = |op: u8| ops.iter().filter(|o| o.1 == op).count() as u64;
-    let (m, x, i_bp, d_bp) = (
-        sum(ops, b'='),
-        sum(ops, b'X'),
-        sum(ops, b'I'),
-        sum(ops, b'D'),
-    );
-    ensure!(
-        sum(ops, b'M') == 0,
-        "CIGAR with M operations, wfmash writes =/X: {line}"
-    );
+    let (m, x, i_bp, d_bp) = (sum(b'='), sum(b'X'), sum(b'I'), sum(b'D'));
+    if m + x == 0 {
+        return Ok(Trim::Empty);
+    }
+    let (qcut_s, qcut_e) = if rev {
+        (used[1].0, used[0].0)
+    } else {
+        (used[0].0, used[1].0)
+    };
+    f[2] = (qs + qcut_s).to_string();
+    f[3] = (qe - qcut_e).to_string();
+    f[7] = (ts + used[0].1).to_string();
+    f[8] = (te - used[1].1).to_string();
     let gi = m as f64 / (m + x + count(b'I') + count(b'D')) as f64;
     let bi = m as f64 / (m + x + i_bp + d_bp) as f64;
     let phred = |p: f64| {
@@ -1263,7 +1368,7 @@ fn trim_record(line: &str) -> Result<Option<(String, u64)>> {
     f[10] = (m + x + i_bp + d_bp).to_string();
     f[11] = phred(1.0 - bi).round().to_string();
     let mut cigar = String::new();
-    for (n, op) in ops {
+    for (n, op) in &ops {
         cigar.push_str(&format!("{n}{}", *op as char));
     }
     for t in f.iter_mut().skip(12) {
@@ -1281,7 +1386,7 @@ fn trim_record(line: &str) -> Result<Option<(String, u64)>> {
             );
         }
     }
-    Ok(Some((f.join("\t"), hd + td)))
+    Ok(Trim::Trimmed(f.join("\t"), del_bp, gap_cols))
 }
 
 /// A number as C++ `std::ostream` writes a double by default (%g, 6 digits).
@@ -1502,31 +1607,62 @@ mod tests {
     }
 
     #[test]
-    fn terminal_deletions_trimmed() {
+    fn record_ends_trimmed() {
+        let gaps = |q: Vec<(u64, u64)>| {
+            GapIndex(HashMap::from([
+                ("q".to_string(), q),
+                ("t".to_string(), vec![]),
+            ]))
+        };
+        let none = gaps(vec![]);
+        let trim = |l: &str, g: &GapIndex| match trim_record(l, g).unwrap() {
+            Trim::Trimmed(t, d, n) => (t, d, n),
+            other => panic!("{other:?}"),
+        };
         // + strand, CIGAR ends 2I3D: the deletion goes, the insertion stays
         let l =
             "q\t100\t10\t30\t+\tt\t100\t20\t41\t15\t23\t9\tgi:f:0.8\tbi:f:0.6\tcg:Z:10=3X5=2I3D";
-        let (t, d) = trim_record(l).unwrap().unwrap();
-        assert_eq!(d, 3);
-        assert_eq!(t, "q\t100\t10\t30\t+\tt\t100\t20\t38\t15\t20\t6\tgi:f:0.789474\tbi:f:0.75\tcg:Z:10=3X5=2I");
+        assert_eq!(
+            trim(l, &none),
+            (
+                "q\t100\t10\t30\t+\tt\t100\t20\t38\t15\t20\t6\tgi:f:0.789474\tbi:f:0.75\tcg:Z:10=3X5=2I".to_string(),
+                3,
+                0
+            )
+        );
         // CIGAR ends 2D3I: both go, the query end moves by the insertion
         let l = "q\t100\t10\t28\t+\tt\t100\t20\t37\t15\t20\t9\tcg:Z:15=2D3I";
-        let (t, _) = trim_record(l).unwrap().unwrap();
         assert_eq!(
-            t,
+            trim(l, &none).0,
             "q\t100\t10\t25\t+\tt\t100\t20\t35\t15\t15\t255\tcg:Z:15="
         );
         // - strand, CIGAR starts 3I4D: the CIGAR start is the query end
         let l = "q\t100\t10\t28\t-\tt\t100\t20\t39\t15\t22\t9\tgi:f:0.8\tbi:f:0.6\tcg:Z:3I4D15=";
-        let (t, _) = trim_record(l).unwrap().unwrap();
         assert_eq!(
-            t,
+            trim(l, &none).0,
             "q\t100\t10\t25\t-\tt\t100\t24\t39\t15\t15\t255\tgi:f:1\tbi:f:1\tcg:Z:15="
         );
         // Terminal insertions alone stay
-        assert!(trim_record("q\t9\t0\t9\t+\tt\t5\t0\t5\t5\t9\t0\tcg:Z:5=4I")
-            .unwrap()
-            .is_none());
+        let l = "q\t9\t0\t9\t+\tt\t5\t0\t5\t5\t9\t0\tcg:Z:5=4I";
+        assert_eq!(trim_record(l, &none).unwrap(), Trim::Unchanged);
+        // + strand starting in a query N-run: its columns go, then the deletion they uncover
+        let l = "q\t100\t10\t30\t+\tt\t100\t20\t42\t20\t22\t9\tcg:Z:3=2D17=";
+        assert_eq!(
+            trim(l, &gaps(vec![(5, 13)])),
+            (
+                "q\t100\t13\t30\t+\tt\t100\t25\t42\t17\t17\t255\tcg:Z:17=".to_string(),
+                2,
+                3
+            )
+        );
+        // - strand ending in a query N-run: the CIGAR front is the query end
+        let l = "q\t100\t10\t30\t-\tt\t100\t20\t40\t20\t20\t255\tcg:Z:20=";
+        assert_eq!(
+            trim(l, &gaps(vec![(27, 40)])).0,
+            "q\t100\t10\t27\t-\tt\t100\t23\t40\t17\t17\t255\tcg:Z:17="
+        );
+        // Aligned only in an N-run
+        assert_eq!(trim_record(l, &gaps(vec![(0, 100)])).unwrap(), Trim::Empty);
         assert_eq!(fmt_g6(0.990070123), "0.99007");
         assert_eq!(fmt_g6(0.6), "0.6");
     }

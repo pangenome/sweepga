@@ -1,8 +1,9 @@
 //! PAF, .1aln and TPA outputs hold the same alignments, for FastGA and
 //! wfmash, with and without the filter: one filter step, one writer.
 //!
-//! Input: data/B-3106.fa (9 sequences of ~3.3 kb) with a 150 bp N-run in the
-//! second sequence, so .1aln records split at N-runs are checked too.
+//! Input: data/B-3106.fa (9 sequences of ~3.3 kb) with N-runs in the second
+//! sequence, at its start and inside, so .1aln records split at N-runs, and
+//! wfmash records that start in an N-run, are checked too.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use sweepga::align_pipeline::{alignment_keys, AlignFormat};
@@ -10,7 +11,7 @@ use tempfile::TempDir;
 
 fn input_with_n_run(dir: &Path) -> PathBuf {
     let mut fasta = std::fs::read("data/B-3106.fa").unwrap();
-    // Second record: N-run over sequence positions 1500..1650
+    // Second record: N-runs over sequence positions 0..100 and 1500..1650
     let header = fasta
         .iter()
         .enumerate()
@@ -22,7 +23,7 @@ fn input_with_n_run(dir: &Path) -> PathBuf {
     let mut pos = 0;
     for b in fasta[seq_start..].iter_mut().take_while(|b| **b != b'>') {
         if *b != b'\n' {
-            if (1500..1650).contains(&pos) {
+            if pos < 100 || (1500..1650).contains(&pos) {
                 *b = b'N';
             }
             pos += 1;

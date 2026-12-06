@@ -142,6 +142,8 @@ Output path is chosen by `--output-file` (extension auto-detected) or
 the explicit `--paf` / `--1aln` / `--tpa` flags. Every format holds the same
 alignments: sweepga filters once, in the aligner's format (FastGA .1aln,
 wfmash PAF), and converts the kept alignments to the requested format.
+wfmash alignment ends that a `.1aln` cannot hold are trimmed first, in every
+format: columns in N-runs, and terminal indels up to the innermost deletion.
 
 ## Alnstats
 
