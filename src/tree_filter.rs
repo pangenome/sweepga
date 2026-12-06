@@ -3,11 +3,9 @@
 //
 // The sparsification enum lives in `knn_graph` (unified grammar; see
 // `knn_graph::SparsificationStrategy`). This module exposes the
-// alignment-level helpers (`apply_tree_filter_to_paf`, `apply_tree_filter_to_1aln`)
-// that consume the already-parsed `k_nearest`/`k_farthest`/`random_fraction`
+// alignment-level helper (`tree_keep_ranks`) that consume the already-parsed `k_nearest`/`k_farthest`/`random_fraction`
 // fields.
 
-use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 
 /// Extract PanSN genome prefix from sequence name
@@ -200,243 +198,28 @@ pub(crate) fn filter_tree_based(
     keep_indices
 }
 
-/// Apply tree-based sparsification to a PAF file
-/// Reads PAF, filters based on tree strategy, writes to output file
-pub fn apply_tree_filter_to_paf(
-    input_path: &str,
-    output_path: &str,
+/// Ranks of the records that tree sparsification keeps: records between the
+/// genome pairs chosen from the identity matrix of `metadata`.
+pub fn tree_keep_ranks(
+    metadata: &[crate::paf_filter::RecordMeta],
     k_nearest: usize,
     k_farthest: usize,
     random_fraction: f64,
-) -> Result<()> {
-    use std::fs::File;
-    use std::io::{BufRead, BufReader, Write};
-
-    // Parse PAF file into alignments
-    let file = File::open(input_path)?;
-    let reader = BufReader::new(file);
-
-    let mut alignments = Vec::new();
-    let mut paf_lines = Vec::new();
-
-    for line in reader.lines() {
-        let line = line?;
-        if line.starts_with('#') || line.is_empty() {
-            continue;
-        }
-
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 11 {
-            continue;
-        }
-
-        // Parse PAF fields
-        let query_name = fields[0].to_string();
-        let target_name = fields[5].to_string();
-        let matches = fields[9].parse::<u64>().unwrap_or(0);
-        let block_length = fields[10].parse::<u64>().unwrap_or(1);
-        let identity = matches as f64 / block_length as f64;
-
-        alignments.push(PafAlignment {
-            query_name,
-            target_name,
-            matches,
-            block_length,
-            identity,
-        });
-        paf_lines.push(line);
-    }
-
-    // eprintln!(
-    //     "[sweepga] Tree filtering: {} total alignments",
-    //     alignments.len()
-    // );
-
-    // Apply tree filtering
-    let keep_indices = filter_tree_based(&alignments, k_nearest, k_farthest, random_fraction);
-
-    // eprintln!(
-    //     "[sweepga] Tree filtering: keeping {} alignments (tree:{}{}{})",
-    //     keep_indices.len(),
-    //     k_nearest,
-    //     if k_farthest > 0 {
-    //         format!(",{k_farthest}")
-    //     } else {
-    //         String::new()
-    //     },
-    //     if random_fraction > 0.0 {
-    //         format!(",{random_fraction}")
-    //     } else {
-    //         String::new()
-    //     }
-    // );
-
-    // Write filtered PAF
-    let mut output = File::create(output_path)?;
-    for &idx in &keep_indices {
-        writeln!(output, "{}", paf_lines[idx])?;
-    }
-    output.flush()?;
-
-    Ok(())
-}
-
-/// Apply tree-based filtering directly to .1aln file (native format, no conversion)
-/// Reads .1aln alignments, builds identity matrix, selects tree pairs, writes filtered .1aln
-pub fn apply_tree_filter_to_1aln(
-    input_path: &str,
-    output_path: &str,
-    k_nearest: usize,
-    k_farthest: usize,
-    random_fraction: f64,
-    quiet: bool,
-) -> Result<()> {
-    use crate::aln_filter::AlnFilterReader;
-
-    // Step 1: Read all alignments and build identity matrix
-    let mut reader = AlnFilterReader::open(input_path)?;
-    let mut all_alignments = Vec::new();
-    let mut genome_pairs: HashMap<(String, String), (f64, f64)> = HashMap::new();
-
-    while let Some(aln) = reader.read_alignment()? {
-        let query_genome = extract_genome_prefix(&aln.query_name);
-        let target_genome = extract_genome_prefix(&aln.target_name);
-
-        // Skip self-comparisons
-        if query_genome != target_genome {
-            // Accumulate for identity matrix
-            let key = if query_genome < target_genome {
-                (query_genome.clone(), target_genome.clone())
-            } else {
-                (target_genome.clone(), query_genome.clone())
-            };
-
-            let aln_len = (aln.query_end - aln.query_start) as usize;
-            let entry = genome_pairs.entry(key).or_insert((0.0, 0.0));
-            entry.0 += aln.matches as f64;
-            entry.1 += aln_len as f64;
-        }
-
-        all_alignments.push(aln);
-    }
-
-    if !quiet {
-        // eprintln!(
-        //     "[sweepga] Tree filtering: read {} alignments from .1aln",
-        //     all_alignments.len()
-        // );
-    }
-
-    // Step 2: Build identity matrix
-    let identity_matrix: HashMap<(String, String), f64> = genome_pairs
-        .into_iter()
-        .map(|(key, (total_matches, total_length))| {
-            let identity = if total_length > 0.0 {
-                total_matches / total_length
-            } else {
-                0.0
-            };
-            (key, identity)
-        })
-        .collect();
-
-    // Step 3: Select tree pairs
-    let selected_pairs =
-        select_tree_pairs(&identity_matrix, k_nearest, k_farthest, random_fraction);
-
-    // Step 4: Build a set of passing ranks (indices where filter passes)
-    let passing_ranks: HashSet<usize> = all_alignments
+) -> HashSet<usize> {
+    let alignments: Vec<PafAlignment> = metadata
         .iter()
-        .enumerate()
-        .filter_map(|(idx, aln)| {
-            let query_genome = extract_genome_prefix(&aln.query_name);
-            let target_genome = extract_genome_prefix(&aln.target_name);
-
-            // Skip self-comparisons
-            if query_genome == target_genome {
-                return None;
-            }
-
-            // Check if this pair is selected
-            let pair = if query_genome < target_genome {
-                (query_genome, target_genome)
-            } else {
-                (target_genome, query_genome)
-            };
-
-            if selected_pairs.contains(&pair) {
-                Some(idx)
-            } else {
-                None
-            }
+        .map(|m| PafAlignment {
+            query_name: m.query_name.clone(),
+            target_name: m.target_name.clone(),
+            matches: m.matches,
+            block_length: m.block_length,
+            identity: m.identity,
         })
         .collect();
-
-    if !quiet {
-        // eprintln!(
-        //     "[sweepga] Tree filtering: keeping {} alignments (tree:{}{}{})",
-        //     passing_ranks.len(),
-        //     k_nearest,
-        //     if k_farthest > 0 {
-        //         format!(",{k_farthest}")
-        //     } else {
-        //         String::new()
-        //     },
-        //     if random_fraction > 0.0 {
-        //         format!(",{random_fraction}")
-        //     } else {
-        //         String::new()
-        //     }
-        // );
-    }
-
-    // Step 6: Write filtered .1aln using unified_filter's rank-based copying
-    let mut reader = fastga_rs::AlnReader::open(input_path)?;
-    let mut writer = fastga_rs::AlnWriter::create_with_gdb(
-        std::path::Path::new(output_path),
-        std::path::Path::new(input_path),
-        true, // binary
-    )?;
-
-    let mut rank = 0;
-    let input_file = &mut reader.file;
-
-    // Read through input file, copying only alignments that passed tree filtering
-    loop {
-        let line_type = input_file.read_line();
-        if line_type == '\0' {
-            break; // EOF
-        }
-
-        if line_type == 'A' {
-            if passing_ranks.contains(&rank) {
-                // This alignment passed tree filtering - copy it with trace data
-                writer.copy_alignment_record_from_file(input_file)?;
-            } else {
-                // Skip this alignment and its trace data
-                loop {
-                    let next_type = input_file.read_line();
-                    if next_type == '\0' {
-                        break; // EOF
-                    }
-                    if next_type == 'T' {
-                        // Read past X record too
-                        input_file.read_line();
-                        break;
-                    }
-                    if next_type == 'A' {
-                        // Hit next alignment without trace data
-                        break;
-                    }
-                }
-            }
-            rank += 1;
-        }
-    }
-
-    writer.finalize();
-
-    Ok(())
+    filter_tree_based(&alignments, k_nearest, k_farthest, random_fraction)
+        .into_iter()
+        .map(|i| metadata[i].rank)
+        .collect()
 }
 
 #[cfg(test)]

@@ -18,7 +18,7 @@ pub enum IndexCreationError {
     SizeLimitExceeded {
         batch_size_mb: u64,
         suggested_limit: u64,
-        underlying_error: String
+        underlying_error: String,
     },
     /// Other index creation failure
     Other(String),
@@ -27,7 +27,11 @@ pub enum IndexCreationError {
 impl std::fmt::Display for IndexCreationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            IndexCreationError::SizeLimitExceeded { batch_size_mb, suggested_limit, underlying_error } => {
+            IndexCreationError::SizeLimitExceeded {
+                batch_size_mb,
+                suggested_limit,
+                underlying_error,
+            } => {
                 write!(f,
                     "GIXmake index creation failed: batch size {}MB likely exceeds FastGA's index size limit. \
                      Try --batch-bytes {}M or smaller. Original error: {}",
@@ -412,7 +416,8 @@ impl FastGAIntegration {
         let kmer_freq = self
             .config
             .adaptive_seed_cutoff
-            .expect("FastGAIntegration::new always sets adaptive_seed_cutoff") as i32;
+            .expect("FastGAIntegration::new always sets adaptive_seed_cutoff")
+            as i32;
 
         // Use absolute paths to handle batch alignment where query and target
         // may be in different directories with the same filename
@@ -569,6 +574,21 @@ impl FastGAIntegration {
         Self::move_1aln_to_temp(&aln_path)
     }
 
+    /// Align `fasta` with itself to a .1aln, FastGA's native output, in the
+    /// directory of `fasta`. FastGA builds and removes its own GDB and index,
+    /// so the .1aln refers to `fasta` for its sequences.
+    pub fn align_self_to_1aln(&self, fasta: &Path) -> Result<PathBuf> {
+        if let Some(ref dir) = self.temp_dir {
+            std::env::set_var("TMPDIR", dir);
+        }
+        let aln = self
+            .align_orchestrator()
+            .align_to_1aln(fasta, fasta)
+            .map_err(|e| anyhow::anyhow!("FastGA failed on {}: {e}", fasta.display()))?;
+        log::info!("[fastga] {} aligned with itself to {aln}", fasta.display());
+        Ok(PathBuf::from(aln))
+    }
+
     /// Move a FastGA .1aln and its .1gdb (same base name) to a new temp file and return it.
     fn move_1aln_to_temp(aln_path: &str) -> Result<NamedTempFile> {
         // Derive .1gdb path from .1aln path
@@ -579,7 +599,11 @@ impl FastGAIntegration {
             + ".1gdb";
 
         // Create temp file for .1aln (NamedTempFile ensures unique name)
-        let temp_aln = NamedTempFile::new().context("Failed to create temp .1aln file")?;
+        // The .1aln suffix lets ONEcode tools (ALNtoPAF) open the file by its path.
+        let temp_aln = tempfile::Builder::new()
+            .suffix(".1aln")
+            .tempfile()
+            .context("Failed to create temp .1aln file")?;
         let temp_aln_path = temp_aln.path();
 
         // Derive temp .1gdb path (same base name as temp .1aln)
