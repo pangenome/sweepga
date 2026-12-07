@@ -1007,7 +1007,7 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 [[package]]
 name = "lib_wfa2"
 version = "0.1.0"
-source = "git+https://github.com/AndreaGuarracino/lib_wfa2?rev=787093a7880a26b1b9b25bdb038b899784e01c81#787093a7880a26b1b9b25bdb038b899784e01c81"
+source = "git+https://github.com/AndreaGuarracino/lib_wfa2?rev=b46edf73b0ae81aca02f55786a307f106509624e#b46edf73b0ae81aca02f55786a307f106509624e"
 
 [[package]]
 name = "libc"
@@ -1880,7 +1880,7 @@ dependencies = [
 [[package]]
 name = "tpa"
 version = "0.1.0"
-source = "git+https://github.com/AndreaGuarracino/tpa?rev=f21b0127c46646d0e73657ddd3162d0417e5c3c1#f21b0127c46646d0e73657ddd3162d0417e5c3c1"
+source = "git+https://github.com/AndreaGuarracino/tpa?rev=c92dbfbbb610fd28f2d265338bdbaddd455d4983#c92dbfbbb610fd28f2d265338bdbaddd455d4983"
 dependencies = [
  "bgzip",
  "env_logger",
@@ -1896,7 +1896,7 @@ dependencies = [
 [[package]]
 name = "tracepoints"
 version = "0.1.0"
-source = "git+https://github.com/GuarracinoLab/tracepoints?rev=2aa427e774e66adab6e2a864f2ed2e865ca16f71#2aa427e774e66adab6e2a864f2ed2e865ca16f71"
+source = "git+https://github.com/GuarracinoLab/tracepoints?rev=a90d83cfaa0d1e6459911c4ab7966a41b180fc5e#a90d83cfaa0d1e6459911c4ab7966a41b180fc5e"
 dependencies = [
  "lib_wfa2",
 ]
