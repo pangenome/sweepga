@@ -6,7 +6,8 @@
 //! wfmash records that start in an N-run, are checked too.
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use sweepga::align_pipeline::{alignment_keys, AlignFormat};
+use sweepga::align_pipeline::{alignment_keys, trim_record_ends, AlignFormat, GapIndex};
+use sweepga::binary_paths::get_embedded_binary_path;
 use tempfile::TempDir;
 
 fn input_with_n_run(dir: &Path) -> PathBuf {
@@ -92,4 +93,69 @@ fn wfmash_filtered() {
 #[test]
 fn wfmash_unfiltered() {
     check("wfmash", true);
+}
+
+/// yeast11 ZP591#0#chrV vs CR85#0#chrV: a wfmash record on '-' whose CIGAR
+/// starts with an insertion over a query N-run and 15 bp past it, in another
+/// contig. The trim cuts the whole insertion, so the .1aln holds the record.
+#[test]
+fn terminal_insertion_past_n_run() {
+    let dir = TempDir::new().unwrap();
+    let mut x = 1u64;
+    let mut seq = |n: usize| -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                b"ACGT"[(x >> 62) as usize]
+            })
+            .collect()
+    };
+    // Query: 1000 bp, 100 N, 15 bp. Target: reverse complement of the 1000 bp
+    let s = seq(1000);
+    let q = [s.clone(), vec![b'N'; 100], seq(15)].concat();
+    let t: Vec<u8> = s
+        .iter()
+        .rev()
+        .map(|&b| match b {
+            b'A' => b'T',
+            b'C' => b'G',
+            b'G' => b'C',
+            _ => b'A',
+        })
+        .collect();
+    let fasta = dir.path().join("pair.fa");
+    let mut fa = b">q\n".to_vec();
+    for part in [&q[..], b"\n>t\n", &t[..], b"\n"] {
+        fa.extend_from_slice(part);
+    }
+    std::fs::write(&fasta, fa).unwrap();
+    let paf = dir.path().join("pair.paf");
+    std::fs::write(
+        &paf,
+        "q\t1115\t0\t1115\t-\tt\t1000\t0\t1000\t1000\t1115\t255\tcg:Z:115I1000=\n",
+    )
+    .unwrap();
+    let gaps = GapIndex::from_fastas(&[fasta.clone()]).unwrap();
+    assert_eq!(trim_record_ends(&paf, &gaps).unwrap(), 1);
+    assert_eq!(
+        std::fs::read_to_string(&paf).unwrap(),
+        "q\t1115\t0\t1000\t-\tt\t1000\t0\t1000\t1000\t1000\t255\tcg:Z:1000=\n"
+    );
+    let out = Command::new(get_embedded_binary_path("PAFtoALN").unwrap())
+        .arg("-T1")
+        .arg(dir.path().join("pair"))
+        .arg(&fasta)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "PAFtoALN failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        alignment_keys(&dir.path().join("pair.1aln"), AlignFormat::OneAln).unwrap(),
+        alignment_keys(&paf, AlignFormat::Paf).unwrap()
+    );
 }
