@@ -20,7 +20,7 @@ pub fn extract_1aln_metadata<P: AsRef<Path>>(
     let raw = RawAlignments::from_file(path.as_ref(), AlignFormat::OneAln)?;
     let filter = PafFilter::new(crate::paf_filter::default_filter_config());
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let metadata = crate::align_pipeline::read_metadata(&raw, &filter, threads)?;
+    let (metadata, _) = crate::align_pipeline::read_metadata(&raw, &filter, threads)?;
     let path_str = path.as_ref().to_str().context("Invalid path")?;
     let mut reader = fastga_rs::AlnReader::open(path_str).context("Failed to open .1aln file")?;
     let name_to_id = reader

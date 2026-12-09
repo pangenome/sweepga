@@ -3,6 +3,7 @@ use indexmap::{IndexMap, IndexSet};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufWriter, Write};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use crate::mapping::ChainStatus;
@@ -337,32 +338,49 @@ impl PafFilter {
     /// Main filtering pipeline using record ranks
     pub fn filter_paf<P: AsRef<Path>>(&self, input_path: P, output_path: P) -> Result<()> {
         // First pass: extract metadata for all records
-        let metadata = self.extract_metadata(&input_path)?;
+        let (metadata, line_lens) = self.extract_metadata(&input_path)?;
 
         // Apply filters to get passing record ranks
         let passing_ranks = self.apply_filters(metadata)?;
 
         // Second pass: write passing records with annotations
-        self.write_filtered_output(&input_path, &output_path, passing_ranks)?;
+        self.write_filtered_output(&input_path, &output_path, passing_ranks, &line_lens)?;
 
         Ok(())
     }
 
     /// Extract metadata from PAF without modifying records (private implementation)
-    fn extract_metadata<P: AsRef<Path>>(&self, path: P) -> Result<Vec<RecordMeta>> {
+    fn extract_metadata<P: AsRef<Path>>(&self, path: P) -> Result<(Vec<RecordMeta>, Vec<u32>)> {
         self.extract_metadata_from_reader(open_paf_input(path.as_ref())?)
     }
 
     /// Filter metadata of PAF lines, one record per line, ranked by line number.
     /// The one metadata definition of every input format: a .1aln is read
-    /// through the PAF lines ALNtoPAF writes for it.
-    pub fn extract_metadata_from_reader<R: BufRead>(&self, reader: R) -> Result<Vec<RecordMeta>> {
+    /// through the PAF lines ALNtoPAF writes for it. Also returns the byte
+    /// length of every line, newline included.
+    pub fn extract_metadata_from_reader<R: BufRead>(
+        &self,
+        mut reader: R,
+    ) -> Result<(Vec<RecordMeta>, Vec<u32>)> {
         let mut metadata = Vec::new();
+        let mut line_lens = Vec::new();
         let mut has_cigar = false;
         let mut checked_cigar = false;
+        let mut buf = String::new();
 
-        for (rank, line) in reader.lines().enumerate() {
-            let line = line?;
+        for rank in 0.. {
+            buf.clear();
+            let len = reader.read_line(&mut buf)?;
+            if len == 0 {
+                break;
+            }
+            line_lens.push(
+                u32::try_from(len)
+                    .map_err(|_| anyhow::anyhow!("PAF line {} is longer than 4 GiB", rank + 1))?,
+            );
+            let line = buf
+                .strip_suffix('\n')
+                .map_or(buf.as_str(), |l| l.strip_suffix('\r').unwrap_or(l));
             let fields: Vec<&str> = line.split('\t').collect();
 
             if fields.len() < 11 {
@@ -438,7 +456,7 @@ impl PafFilter {
             });
         }
 
-        Ok(metadata)
+        Ok((metadata, line_lens))
     }
 
     /// Apply filtering pipeline following wfmash's algorithm
@@ -1777,26 +1795,78 @@ impl PafFilter {
         Ok(result)
     }
 
-    /// Write filtered output with annotations
+    /// Write the kept records with annotations (`line_lens`: the byte length
+    /// of every input line, from the metadata pass), ordered by query name, start
+    /// and end, target name, start and end, strand, then record text: the
+    /// output does not depend on the input order (e.g. aligner threads).
     pub fn write_filtered_output<P: AsRef<Path>>(
         &self,
         input_path: P,
         output_path: P,
         passing: HashMap<usize, RecordMeta>,
+        line_lens: &[u32],
     ) -> Result<()> {
-        let output_file = File::create(output_path)?;
-        let mut writer = BufWriter::new(output_file);
-
-        // Scaffolds_only mode is now handled the same as normal mode
-        // since we're returning actual mappings, not synthetic records
-
-        // Normal mode - read input and filter
-        let reader = open_paf_input(input_path)?;
-
-        for (rank, line) in reader.lines().enumerate() {
+        let input_path = input_path.as_ref();
+        anyhow::ensure!(
+            !matches!(
+                input_path.extension().and_then(|e| e.to_str()),
+                Some("gz" | "bgz")
+            ),
+            "{} is compressed: decompress it first, the filter reads kept records back by byte offset",
+            input_path.display()
+        );
+        // Byte offset and length of each kept line
+        let mut kept = Vec::with_capacity(passing.len());
+        let mut offset = 0u64;
+        for (rank, &len) in line_lens.iter().enumerate() {
             if let Some(meta) = passing.get(&rank) {
-                let mut line = line?;
-                annotate_paf_line(&mut line, meta);
+                kept.push((meta, offset, len as usize));
+            }
+            offset += u64::from(len);
+        }
+        anyhow::ensure!(
+            kept.len() == passing.len(),
+            "{} of {} kept records are past the {} lines of {}",
+            passing.len() - kept.len(),
+            passing.len(),
+            line_lens.len(),
+            input_path.display()
+        );
+        fn key(m: &RecordMeta) -> (&str, u64, u64, &str, u64, u64, char) {
+            (
+                &m.query_name,
+                m.query_start,
+                m.query_end,
+                &m.target_name,
+                m.target_start,
+                m.target_end,
+                m.strand,
+            )
+        }
+        kept.sort_unstable_by(|a, b| key(a.0).cmp(&key(b.0)));
+
+        let file = File::open(input_path)?;
+        let mut writer = BufWriter::new(File::create(output_path)?);
+        let (mut bytes, mut lines) = (Vec::new(), Vec::<String>::new());
+        // Records with the same coordinates are ordered by their text
+        for group in kept.chunk_by(|a, b| key(a.0) == key(b.0)) {
+            for (i, &(meta, offset, len)) in group.iter().enumerate() {
+                bytes.resize(len, 0);
+                file.read_exact_at(&mut bytes, offset)?;
+                let text = std::str::from_utf8(&bytes)?;
+                let text = text
+                    .strip_suffix('\n')
+                    .map_or(text, |t| t.strip_suffix('\r').unwrap_or(t));
+                if lines.len() == i {
+                    lines.push(String::new());
+                }
+                lines[i].clear();
+                lines[i].push_str(text);
+                annotate_paf_line(&mut lines[i], meta);
+            }
+            let group_lines = &mut lines[..group.len()];
+            group_lines.sort_unstable();
+            for line in group_lines.iter() {
                 writeln!(writer, "{line}")?;
             }
         }
@@ -1851,6 +1921,34 @@ pub fn default_filter_config() -> FilterConfig {
 pub fn extract_metadata<P: AsRef<Path>>(path: P) -> Result<(Vec<RecordMeta>, ())> {
     let config = default_filter_config();
     let filter = PafFilter::new(config);
-    let metadata = filter.extract_metadata(path)?;
+    let (metadata, _) = filter.extract_metadata(path)?;
     Ok((metadata, ()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kept_records_in_coordinate_order() -> Result<()> {
+        let records = [
+            "b\t100\t0\t50\t+\tx\t100\t0\t50\t50\t50\t255",
+            "a\t100\t10\t60\t-\ty\t100\t0\t50\t50\t50\t255",
+            "a\t100\t10\t60\t+\tx\t100\t0\t50\t49\t50\t255",
+            "a\t100\t10\t60\t+\tx\t100\t0\t50\t48\t50\t255",
+        ];
+        let dir = tempfile::tempdir()?;
+        let (input, output) = (dir.path().join("in.paf"), dir.path().join("out.paf"));
+        let filter = PafFilter::new(default_filter_config());
+        for order in [[0, 1, 2, 3], [2, 0, 3, 1]] {
+            std::fs::write(&input, order.map(|i| records[i]).join("\n") + "\n")?;
+            filter.filter_paf(&input, &output)?;
+            let written: Vec<String> = std::fs::read_to_string(&output)?
+                .lines()
+                .map(|l| l.split('\t').take(12).collect::<Vec<_>>().join("\t"))
+                .collect();
+            assert_eq!(written, [3, 2, 1, 0].map(|i| records[i]));
+        }
+        Ok(())
+    }
 }
