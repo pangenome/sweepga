@@ -544,6 +544,23 @@ impl PafFilter {
         }
 
         filtered_chains = self.apply_scaffold_plane_sweep(filtered_chains)?;
+
+        // Number chains by their coordinates, not by PAF record order, so that the
+        // ch:Z labels do not change when an aligner writes records in another order.
+        fn chain_order(c: &MergedChain) -> (&str, u64, u64, &str, u64, u64, char, u64, u64) {
+            (
+                &c.query_name,
+                c.query_start,
+                c.query_end,
+                &c.target_name,
+                c.target_start,
+                c.target_end,
+                c.strand,
+                c.sum_matches,
+                c.sum_block_lengths,
+            )
+        }
+        filtered_chains.sort_by(|a, b| chain_order(a).cmp(&chain_order(b)));
         // log::info!(
         //     "[sweepga]   Scaffold sweep: {} → {} scaffolds",
         //     before_sweep,

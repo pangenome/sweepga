@@ -343,3 +343,41 @@ fn test_centromere_inversion_filtering() {
         "Chain should pass with Y=0 (no filter)"
     );
 }
+
+#[test]
+fn test_chain_labels_independent_of_input_order() {
+    // Two chains on different sequence pairs: their ch:Z labels must not depend
+    // on which chain comes first in the input PAF.
+    let records = [
+        "qA\t100000\t0\t1000\t+\ttA\t100000\t0\t1000\t950\t1000\t60\tNM:i:50\tcg:Z:950=50X",
+        "qA\t100000\t2000\t3000\t+\ttA\t100000\t2000\t3000\t950\t1000\t60\tNM:i:50\tcg:Z:950=50X",
+        "qB\t100000\t0\t1000\t+\ttB\t100000\t0\t1000\t950\t1000\t60\tNM:i:50\tcg:Z:950=50X",
+    ];
+    let labels = |order: &[usize]| {
+        let mut file = NamedTempFile::new().unwrap();
+        for &i in order {
+            writeln!(file, "{}", records[i]).unwrap();
+        }
+        file.flush().unwrap();
+        let output = std::process::Command::new(sweepga_bin())
+            .arg(file.path())
+            .args(["--min-aln-identity", "0.90", "--scaffold-mass", "0"])
+            .output()
+            .expect("Failed to run sweepga");
+        assert!(output.status.success(), "sweepga failed");
+        let mut labels: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|l| !l.starts_with('[') && !l.is_empty())
+            .map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                let ch = f.iter().find(|x| x.starts_with("ch:Z:")).expect("no ch:Z tag");
+                format!("{}:{} {}", f[0], f[2], ch)
+            })
+            .collect();
+        labels.sort();
+        labels
+    };
+    let forward = labels(&[0, 1, 2]);
+    assert_eq!(forward.len(), 3);
+    assert_eq!(forward, labels(&[2, 1, 0]));
+}
