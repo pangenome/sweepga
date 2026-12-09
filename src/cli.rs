@@ -163,6 +163,14 @@ pub struct AlnArgs {
            help_heading = "Alignment options")]
     pub fastga_frequency_multiplier: usize,
 
+    /// FastGA seeds per target haplotype (FastGA -H): a near-identical haplotype no longer
+    /// hides the seeds to a distant one. --fastga-frequency applies per haplotype, default 10.
+    /// An all-vs-all run also uses FastGA's self mode. Slower and more memory. It can align
+    /// across chromosomes through repeat copies: `--num-mappings 1:1` keeps one alignment per
+    /// region (yeast11, ABA same-chromosome fraction 0.77 -> 0.99).
+    #[clap(long = "fastga-haplotype-seeds", help_heading = "Alignment options")]
+    pub fastga_haplotype_seeds: bool,
+
     /// Minimum percent identity for wfmash mapping (e.g. "90" or ANI preset "ani50-2")
     #[clap(long = "map-pct-identity", help_heading = "Alignment options")]
     pub map_pct_identity: Option<String>,

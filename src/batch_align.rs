@@ -86,6 +86,7 @@ impl FastGABatchAligner {
         threads: usize,
         min_alignment_length: u64,
         tempdir: Option<String>,
+        haplotype_seeds: bool,
     ) -> Self {
         Self {
             fastga: crate::fastga_integration::FastGAIntegration::new(
@@ -93,7 +94,8 @@ impl FastGABatchAligner {
                 threads,
                 min_alignment_length,
                 tempdir,
-            ),
+            )
+            .with_haplotype_seeds(haplotype_seeds),
             gdb_bases: std::cell::RefCell::new(Vec::new()),
         }
     }

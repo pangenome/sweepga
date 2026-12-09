@@ -188,6 +188,8 @@ pub struct AlignerSettings {
     /// FastGA k-mer frequency cutoff (-f); `None` = haplotypes x `kmer_frequency_multiplier`.
     pub kmer_frequency: Option<usize>,
     pub kmer_frequency_multiplier: usize,
+    /// FastGA -H: seeds per target haplotype.
+    pub fastga_haplotype_seeds: bool,
     pub num_threads: usize,
     /// Minimum alignment length (FastGA -l, wfmash -l); 0 = aligner default.
     pub min_aln_length: u64,
@@ -1044,8 +1046,11 @@ pub fn align(
         same || (settings.batch_size.is_none() && batch_bytes.is_none()),
         "--batch-bytes, --batch-size, --max-disk and --all-pairs split one FASTA into genome batches: not with a target and a query FASTA"
     );
+    // With per-haplotype seeds, -f counts per haplotype: FastGA's default 10.
     let kmer_frequency = crate::pansn::fastga_frequency(
-        settings.kmer_frequency,
+        settings.kmer_frequency.or(settings
+            .fastga_haplotype_seeds
+            .then_some(crate::pansn::MIN_FASTGA_FREQUENCY)),
         settings.kmer_frequency_multiplier,
         set.haplotypes(),
     );
@@ -1105,6 +1110,7 @@ pub fn align(
                 settings.num_threads,
                 settings.min_aln_length,
                 settings.temp_dir.clone(),
+                settings.fastga_haplotype_seeds,
             )),
             other => bail!("unknown aligner '{other}': use fastga or wfmash"),
         };
@@ -1139,7 +1145,8 @@ pub fn align(
                     settings.num_threads,
                     settings.min_aln_length,
                     settings.temp_dir.clone(),
-                );
+                )
+                .with_haplotype_seeds(settings.fastga_haplotype_seeds);
                 // FastGA builds and removes its own GDB: the .1aln then refers to the FASTA
                 let aln = fastga.align_in_place_to_1aln(&query, &target)?;
                 RawAlignments::temp(

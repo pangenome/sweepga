@@ -200,6 +200,7 @@ impl FromStr for FastGAPreset {
 pub struct FastGAIntegration {
     config: Config,
     temp_dir: Option<String>,
+    haplotype_seeds: bool,
 }
 
 impl FastGAIntegration {
@@ -217,7 +218,17 @@ impl FastGAIntegration {
             .adaptive_seed_cutoff(frequency)
             .build();
 
-        FastGAIntegration { config, temp_dir }
+        FastGAIntegration {
+            config,
+            temp_dir,
+            haplotype_seeds: false,
+        }
+    }
+
+    /// FastGA -H: seeds per target haplotype (see `FastGAOrchestrator::haplotype_seeds`).
+    pub fn with_haplotype_seeds(mut self, on: bool) -> Self {
+        self.haplotype_seeds = on;
+        self
     }
 
     pub fn prepare_gdb(&self, fasta_path: &Path) -> Result<String> {
@@ -235,6 +246,7 @@ impl FastGAIntegration {
             min_identity: self.config.min_identity.unwrap_or(0.7),
             kmer_freq: self.config.adaptive_seed_cutoff.unwrap_or(10) as i32,
             temp_dir: get_temp_dir(self.temp_dir.as_deref()),
+            haplotype_seeds: false,
         };
 
         // Prepare GDB
@@ -269,6 +281,7 @@ impl FastGAIntegration {
             min_identity: self.config.min_identity.unwrap_or(0.7),
             kmer_freq: self.config.adaptive_seed_cutoff.unwrap_or(10) as i32,
             temp_dir: get_temp_dir(self.temp_dir.as_deref()),
+            haplotype_seeds: false,
         };
 
         let gdb_base = orchestrator
@@ -293,6 +306,7 @@ impl FastGAIntegration {
             min_identity: self.config.min_identity.unwrap_or(0.7),
             kmer_freq: self.config.adaptive_seed_cutoff.unwrap_or(10) as i32,
             temp_dir: get_temp_dir(self.temp_dir.as_deref()),
+            haplotype_seeds: false,
         };
 
         orchestrator
@@ -391,6 +405,9 @@ impl FastGAIntegration {
         let mut cmd = Command::new(&fastga_bin);
         cmd.arg(format!("-1:{}", temp_aln_filename.to_string_lossy()))
             .arg(format!("-T{}", self.config.num_threads));
+        if self.haplotype_seeds {
+            cmd.arg("-H");
+        }
 
         if kmer_freq != 10 {
             cmd.arg(format!("-f{}", kmer_freq));
@@ -406,10 +423,12 @@ impl FastGAIntegration {
             }
         }
 
-        // Use absolute paths so cross-directory batch alignments work correctly
-        cmd.arg(&query_abs)
-            .arg(&target_abs)
-            .current_dir(working_dir);
+        // Use absolute paths so cross-directory batch alignments work correctly.
+        // With -H, a batch against itself runs FastGA's self mode (one genome argument).
+        cmd.arg(&query_abs).current_dir(working_dir);
+        if !(self.haplotype_seeds && query_abs == target_abs) {
+            cmd.arg(&target_abs);
+        }
 
         let output = cmd
             .output()
@@ -600,6 +619,7 @@ impl FastGAIntegration {
                 .expect("FastGAIntegration::new always sets adaptive_seed_cutoff")
                 as i32,
             temp_dir: get_temp_dir(self.temp_dir.as_deref()),
+            haplotype_seeds: self.haplotype_seeds,
         }
     }
 
