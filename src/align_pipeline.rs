@@ -428,17 +428,18 @@ fn alntopaf<T>(
 
 /// Filter metadata of native alignments. A .1aln is read through its
 /// `ALNtoPAF -x` lines, so a .1aln and its PAF give the same metadata.
+/// Also returns the byte length of every line of a PAF (none for a .1aln).
 pub fn read_metadata(
     raw: &RawAlignments,
     filter: &PafFilter,
     threads: usize,
-) -> Result<Vec<RecordMeta>> {
+) -> Result<(Vec<RecordMeta>, Vec<u32>)> {
     match raw.format {
         AlignFormat::Paf => {
             filter.extract_metadata_from_reader(crate::paf::open_paf_input(&raw.path)?)
         }
         AlignFormat::OneAln => {
-            let meta = alntopaf(&raw.path, &raw.workdir, threads, |r| {
+            let (meta, _) = alntopaf(&raw.path, &raw.workdir, threads, |r| {
                 filter.extract_metadata_from_reader(r)
             })?;
             let records = raw.count()?;
@@ -448,7 +449,7 @@ pub fn read_metadata(
                 meta.len(),
                 raw.path.display()
             );
-            Ok(meta)
+            Ok((meta, Vec::new()))
         }
         AlignFormat::Tpa => bail!("TPA is not a native alignment format"),
     }
@@ -513,7 +514,7 @@ pub fn filter_and_write(
             )
         }
         Some(f) => {
-            let meta = read_metadata(raw, &f.filter, threads)?;
+            let (meta, line_lens) = read_metadata(raw, &f.filter, threads)?;
             let raw_records = meta.len();
             let kept = f.select(meta)?;
             log::info!(
@@ -532,8 +533,12 @@ pub fn filter_and_write(
                 .into_temp_path();
             match raw.format {
                 AlignFormat::Paf => {
-                    f.filter
-                        .write_filtered_output(raw.path.as_path(), out.as_ref(), kept)?;
+                    f.filter.write_filtered_output(
+                        raw.path.as_path(),
+                        out.as_ref(),
+                        kept,
+                        &line_lens,
+                    )?;
                     (Some(out), None, report)
                 }
                 AlignFormat::OneAln => {
