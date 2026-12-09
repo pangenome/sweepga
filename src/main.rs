@@ -1579,6 +1579,7 @@ fn process_agc_pairs(
         Some(temp_base.to_string_lossy().to_string()),
         None,
         wfmash_density,
+        args.aln.fastga_haplotype_seeds,
     )?;
 
     // Create work directory for extractions
@@ -1601,6 +1602,7 @@ fn process_agc_pairs(
             args.threads,
             args.aln.block_length.unwrap_or(0),
             Some(temp_base.to_string_lossy().to_string()),
+            args.aln.fastga_haplotype_seeds,
         )?)
     } else {
         None
@@ -1771,6 +1773,7 @@ fn process_agc_batched(
         args.threads,
         args.aln.block_length.unwrap_or(0),
         Some(temp_base.to_string_lossy().to_string()),
+        args.aln.fastga_haplotype_seeds,
     )?;
 
     // Phase 2: Create GDB for all batches
@@ -1858,7 +1861,11 @@ fn process_agc_batched(
 /// For AGC the selected sample list *is* the haplotype set, so the frequency
 /// comes from the sample count, not from PanSN names.
 fn resolve_agc_fastga_freq(args: &Args, num_samples: usize) -> usize {
-    args.aln.frequency.unwrap_or_else(|| {
+    let per_haplotype = args
+        .aln
+        .fastga_haplotype_seeds
+        .then_some(sweepga::pansn::MIN_FASTGA_FREQUENCY);
+    args.aln.frequency.or(per_haplotype).unwrap_or_else(|| {
         num_samples
             .max(1)
             .saturating_mul(args.aln.fastga_frequency_multiplier.max(1))
@@ -1871,14 +1878,13 @@ fn create_fastga_integration(
     num_threads: usize,
     min_alignment_length: u64,
     temp_dir: Option<String>,
+    haplotype_seeds: bool,
 ) -> Result<fastga_integration::FastGAIntegration> {
     use sweepga::fastga_integration::FastGAIntegration;
-    Ok(FastGAIntegration::new(
-        frequency,
-        num_threads,
-        min_alignment_length,
-        temp_dir,
-    ))
+    Ok(
+        FastGAIntegration::new(frequency, num_threads, min_alignment_length, temp_dir)
+            .with_haplotype_seeds(haplotype_seeds),
+    )
 }
 
 /// Create an aligner backend based on the --aligner flag.
@@ -1964,6 +1970,7 @@ fn create_aligner(
     temp_dir: Option<String>,
     avg_seq_len: Option<u64>,
     wfmash_density: Option<f64>,
+    haplotype_seeds: bool,
 ) -> Result<Box<dyn aligner::Aligner>> {
     // Invalid (aligner, flag) combinations are rejected at the CLI entry
     // point; by the time we reach here, `map_pct_identity` is guaranteed
@@ -1975,6 +1982,7 @@ fn create_aligner(
                 num_threads,
                 min_alignment_length.unwrap_or(0),
                 temp_dir,
+                haplotype_seeds,
             )?;
             Ok(Box::new(fastga))
         }
@@ -2105,6 +2113,9 @@ fn main() -> Result<()> {
                 "--fastga-frequency is only supported with --aligner fastga; \
                  wfmash uses its own frequency estimation."
             );
+        }
+        if args.aln.fastga_haplotype_seeds {
+            anyhow::bail!("--fastga-haplotype-seeds is only supported with --aligner fastga");
         }
     }
     if args.aln.aligner == "fastga" && args.aln.map_pct_identity.is_some() {
@@ -2497,6 +2508,7 @@ fn aligner_settings(
         aligner: args.aln.aligner.clone(),
         kmer_frequency,
         kmer_frequency_multiplier: args.aln.fastga_frequency_multiplier,
+        fastga_haplotype_seeds: args.aln.fastga_haplotype_seeds,
         num_threads: args.threads,
         min_aln_length: args.aln.block_length.unwrap_or(0),
         map_pct_identity: args.aln.map_pct_identity.clone(),

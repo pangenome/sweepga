@@ -117,6 +117,8 @@ pub struct SweepgaAlignConfig {
     pub map_pct_identity: Option<String>,
     /// Batch alignment: max resource usage per batch (e.g. `"2G"`).
     pub batch_bytes: Option<String>,
+    /// FastGA -H: seeds per target haplotype.
+    pub fastga_haplotype_seeds: bool,
 }
 
 /// The filter settings of `cfg`: impg's filter, scaffold lengths clamped
@@ -144,6 +146,7 @@ pub fn aligner_settings_from_align_cfg(cfg: &SweepgaAlignConfig) -> Result<Align
         aligner: cfg.aligner.clone(),
         kmer_frequency: cfg.kmer_frequency,
         kmer_frequency_multiplier: cfg.kmer_frequency_multiplier,
+        fastga_haplotype_seeds: cfg.fastga_haplotype_seeds,
         num_threads: cfg.num_threads,
         min_aln_length: cfg.min_aln_length,
         map_pct_identity: cfg.map_pct_identity.clone(),
