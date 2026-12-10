@@ -28,7 +28,7 @@ anyhow = "1.0"
 nom = "7.1"
 rayon = "1.10"
 byteorder = "1.5"
-tempfile = "3.8"
+tempfile = "3.27"
 ordered-float = "4.0"
 fastga-rs = { git = "https://github.com/pangenome/fastga-rs", rev = "601d85bcb2aaf543d23237247e82bdc63a1caa4e" }
 wfmash-rs = { git = "https://github.com/pangenome/wfmash-rs", rev = "6f5705627c4ebe142bfcd8782885a885aa1b3edd" }
