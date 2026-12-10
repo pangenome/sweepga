@@ -31,8 +31,8 @@ byteorder = "1.5"
 tempfile = "3.8"
 ordered-float = "4.0"
 fastga-rs = { git = "https://github.com/pangenome/fastga-rs", rev = "601d85bcb2aaf543d23237247e82bdc63a1caa4e" }
-wfmash-rs = { git = "https://github.com/pangenome/wfmash-rs", rev = "e623b0629977a25fa655535dc18e963856d48347" }
-tpa = { git = "https://github.com/AndreaGuarracino/tpa", rev = "ba4c372c8b18152711eefbd83bef88157af92271" }
+wfmash-rs = { git = "https://github.com/pangenome/wfmash-rs", rev = "6f5705627c4ebe142bfcd8782885a885aa1b3edd" }
+tpa = { git = "https://github.com/AndreaGuarracino/tpa", rev = "455663a98be50fae3b802c69c99c9762861defb3" }
 rust-htslib = { version = "1.0.0", default-features = false, features = ["libdeflate"] }
 ragc-core = { git = "https://github.com/ekg/ragc", rev = "40e5cad11cab7d4df07a72d6b16d68c2d60b0742" }
 onecode = { git = "https://github.com/pangenome/onecode-rs", rev = "e535096d12704e55487be51eacf2ec4e20289d85" }
