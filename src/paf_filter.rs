@@ -481,7 +481,13 @@ impl PafFilter {
         // The plane sweep is already correctly implemented in apply_plane_sweep_to_mappings
         // which groups by query sequence internally. We just need to pass ALL mappings to it.
         let before_plane_sweep = metadata.len();
-        metadata = self.apply_plane_sweep_to_mappings(&metadata)?;
+        metadata = if self.config.mapping_filter_mode == FilterMode::OneToOne
+            && self.config.scaffold_gap > 0
+        {
+            self.one_to_one_on_chains(&metadata)?
+        } else {
+            self.apply_plane_sweep_to_mappings(&metadata)?
+        };
         let after_plane_sweep = metadata.len();
 
         // Report plane sweep if it filtered anything
@@ -1230,6 +1236,134 @@ impl PafFilter {
         Ok(result)
     }
 
+    /// 1:1 on collinear chains: the true homolog keeps the order of its neighbours, so chains
+    /// (scaffold-jump, scaffold-mass) compete 1:1 across the chromosomes of each genome pair and
+    /// the members of the winning chains are kept. Where no winning chain covers a mapping on its
+    /// query or its target sequence, the per-mapping 1:1 sweep decides.
+    fn one_to_one_on_chains(&self, metadata: &[RecordMeta]) -> Result<Vec<RecordMeta>> {
+        let chains: Vec<MergedChain> = self
+            .merge_mappings_into_chains(metadata, self.config.scaffold_gap)?
+            .into_iter()
+            .filter(|c| {
+                c.total_length >= self.config.min_scaffold_length
+                    && c.weighted_identity >= self.config.min_scaffold_identity
+            })
+            .collect();
+        let proxies: Vec<RecordMeta> = chains
+            .iter()
+            .enumerate()
+            .map(|(rank, c)| RecordMeta {
+                rank,
+                query_name: c.query_name.clone(),
+                target_name: c.target_name.clone(),
+                query_start: c.query_start,
+                query_end: c.query_end,
+                target_start: c.target_start,
+                target_end: c.target_end,
+                block_length: c.sum_block_lengths,
+                identity: c.weighted_identity,
+                matches: c.sum_matches,
+                alignment_length: c.sum_block_lengths,
+                strand: c.strand,
+                chain_id: None,
+                chain_status: ChainStatus::Unassigned,
+                discard: false,
+                overlapped: false,
+            })
+            .collect();
+        let winners = self.apply_plane_sweep_to_mappings(&proxies)?;
+        let score = |c: &RecordMeta| {
+            PlaneSweepMapping {
+                idx: c.rank,
+                query_start: c.query_start,
+                query_end: c.query_end,
+                target_start: c.target_start,
+                target_end: c.target_end,
+                identity: c.identity,
+                flags: 0,
+            }
+            .score_with_function(self.config.scoring_function)
+        };
+
+        // Spans of the winning chains with their scores, per axis, sequence and genome on the
+        // other side. As in the sweep of single mappings, a record is kept where it is best at some
+        // position: a member of a winning chain is dropped only when higher-scoring winning chains
+        // cover all of its span on one axis, and a mapping outside the winning chains (kept by the
+        // per-mapping sweep) only when any winning chains cover all of its span on one axis.
+        type Key<'a> = (bool, &'a str, String);
+        let mut spans: HashMap<Key, Vec<(u64, u64, f64)>> = HashMap::new();
+        let mut member_score: HashMap<usize, f64> = HashMap::new();
+        for w in &winners {
+            let sc = score(w);
+            for &rank in &chains[w.rank].member_indices {
+                member_score.insert(rank, sc);
+            }
+            let other = self.genome_key(&w.target_name, false);
+            spans
+                .entry((true, &w.query_name, other))
+                .or_default()
+                .push((w.query_start, w.query_end, sc));
+            let other = self.genome_key(&w.query_name, true);
+            spans
+                .entry((false, &w.target_name, other))
+                .or_default()
+                .push((w.target_start, w.target_end, sc));
+        }
+        let beaten = |m: &RecordMeta, own: f64| {
+            let hit = |key: Key, start: u64, end: u64| {
+                let mut over: Vec<(u64, u64)> = spans
+                    .get(&key)
+                    .into_iter()
+                    .flatten()
+                    .filter(|&&(s, e, sc)| start < e && s < end && sc > own)
+                    .map(|&(s, e, _)| (s, e))
+                    .collect();
+                over.sort_unstable();
+                let mut reach = start;
+                for (s, e) in over {
+                    if s > reach {
+                        break;
+                    }
+                    reach = reach.max(e);
+                }
+                reach >= end
+            };
+            hit(
+                (true, &m.query_name, self.genome_key(&m.target_name, false)),
+                m.query_start,
+                m.query_end,
+            ) || hit(
+                (false, &m.target_name, self.genome_key(&m.query_name, true)),
+                m.target_start,
+                m.target_end,
+            )
+        };
+
+        let members = metadata
+            .iter()
+            .filter(|m| member_score.get(&m.rank).is_some_and(|&sc| !beaten(m, sc)))
+            .cloned();
+        let outside = self
+            .apply_plane_sweep_to_mappings(metadata)?
+            .into_iter()
+            .filter(|m| !member_score.contains_key(&m.rank) && !beaten(m, f64::NEG_INFINITY));
+        let mut kept: Vec<RecordMeta> = members.chain(outside).collect();
+        kept.sort_by_key(|m| m.rank);
+        let kept_members = kept
+            .iter()
+            .filter(|m| member_score.contains_key(&m.rank))
+            .count();
+        log::info!(
+            "[sweepga] 1:1 on chains: {} of {} chains win, {} of their {} mappings kept, {} mappings kept outside them",
+            winners.len(),
+            chains.len(),
+            kept_members,
+            member_score.len(),
+            kept.len() - kept_members
+        );
+        Ok(kept)
+    }
+
     /// Apply scaffold plane sweep - SAME ALGORITHM as regular mappings, just different params
     fn apply_scaffold_plane_sweep(&self, chains: Vec<MergedChain>) -> Result<Vec<MergedChain>> {
         if chains.is_empty() || chains.len() <= 1 {
@@ -1949,6 +2083,33 @@ mod tests {
                 .collect();
             assert_eq!(written, [3, 2, 1, 0].map(|i| records[i]));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn one_to_one_keeps_the_syntenic_copy_over_a_longer_paralog() -> Result<()> {
+        // The B chr7 copy (25-31 kb) chains with its neighbour (0-20 kb); the longer chr2 paralog
+        // covers the copy on B chr7 and wins a per-mapping 1:1 sweep, but not against the chain
+        let records = [
+            "A#0#chr7\t100000\t0\t20000\t+\tB#0#chr7\t100000\t0\t20000\t19800\t20000\t255",
+            "A#0#chr7\t100000\t25000\t31000\t+\tB#0#chr7\t100000\t25000\t31000\t5880\t6000\t255",
+            "A#0#chr2\t100000\t50000\t62000\t+\tB#0#chr7\t100000\t19000\t31000\t11640\t12000\t255",
+        ];
+        let dir = tempfile::tempdir()?;
+        let (input, output) = (dir.path().join("in.paf"), dir.path().join("out.paf"));
+        std::fs::write(&input, records.join("\n") + "\n")?;
+        let filter = PafFilter::new(FilterConfig {
+            mapping_filter_mode: FilterMode::OneToOne,
+            scaffold_gap: 50000,
+            min_scaffold_length: 10000,
+            ..default_filter_config()
+        });
+        filter.filter_paf(&input, &output)?;
+        let written: Vec<String> = std::fs::read_to_string(&output)?
+            .lines()
+            .map(|l| l.split('\t').take(12).collect::<Vec<_>>().join("\t"))
+            .collect();
+        assert_eq!(written, records[..2]);
         Ok(())
     }
 }
