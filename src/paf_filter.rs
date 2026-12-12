@@ -49,6 +49,11 @@ pub struct FilterConfig {
     pub min_scaffold_identity: f64, // Minimum scaffold identity threshold (0.0-1.0)
 }
 
+/// Largest overlap of two neighbours in a chain, on either sequence: a chain is a collinear series, so
+/// two members must not cover the same stretch (tandem copies on one side must not chain onto one copy
+/// on the other); two local alignments that meet can share one seed, FastGA's default k-mer (-k40)
+const MAX_CHAIN_OVERLAP: u64 = 40;
+
 /// Record metadata for filtering without modifying records
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -905,10 +910,10 @@ impl PafFilter {
                     } else {
                         // Overlap: use overlap amount as distance, penalize if too large
                         let overlap = metadata[idx_i].query_end - metadata[idx_j].query_start;
-                        if overlap <= max_gap / 5 {
-                            overlap // Small overlap: use actual overlap distance
+                        if overlap <= MAX_CHAIN_OVERLAP {
+                            overlap // Shared boundary seed: use actual overlap distance
                         } else {
-                            max_gap + 1 // Large overlap: reject
+                            max_gap + 1 // Both cover one stretch: not collinear, reject
                         }
                     };
 
@@ -918,7 +923,7 @@ impl PafFilter {
                             metadata[idx_j].target_start - metadata[idx_i].target_end
                         } else {
                             let overlap = metadata[idx_i].target_end - metadata[idx_j].target_start;
-                            if overlap <= max_gap / 5 {
+                            if overlap <= MAX_CHAIN_OVERLAP {
                                 overlap
                             } else {
                                 max_gap + 1
@@ -928,7 +933,7 @@ impl PafFilter {
                         metadata[idx_i].target_start - metadata[idx_j].target_end
                     } else {
                         let overlap = metadata[idx_j].target_end - metadata[idx_i].target_start;
-                        if overlap <= max_gap / 5 {
+                        if overlap <= MAX_CHAIN_OVERLAP {
                             overlap
                         } else {
                             max_gap + 1
@@ -1949,6 +1954,28 @@ mod tests {
                 .collect();
             assert_eq!(written, [3, 2, 1, 0].map(|i| records[i]));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tandem_copies_do_not_chain_onto_one_copy() -> Result<()> {
+        // Three tandem A copies align to the same B copy: they are not collinear, so they form three
+        // chains (each below the 10 kb scaffold mass, so none is kept), not one 27 kb chain
+        let records = [
+            "A#0#chr12\t100000\t10000\t19000\t+\tB#0#chr12\t100000\t50000\t59000\t8460\t9000\t255",
+            "A#0#chr12\t100000\t19000\t28000\t+\tB#0#chr12\t100000\t50000\t59000\t8460\t9000\t255",
+            "A#0#chr12\t100000\t28000\t37000\t+\tB#0#chr12\t100000\t50000\t59000\t8460\t9000\t255",
+        ];
+        let dir = tempfile::tempdir()?;
+        let (input, output) = (dir.path().join("in.paf"), dir.path().join("out.paf"));
+        std::fs::write(&input, records.join("\n") + "\n")?;
+        let filter = PafFilter::new(FilterConfig {
+            scaffold_gap: 50000,
+            min_scaffold_length: 10000,
+            ..default_filter_config()
+        });
+        filter.filter_paf(&input, &output)?;
+        assert_eq!(std::fs::read_to_string(&output)?, "");
         Ok(())
     }
 }
