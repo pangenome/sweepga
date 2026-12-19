@@ -12,6 +12,9 @@ use crate::plane_sweep_exact::PlaneSweepMapping;
 use crate::plane_sweep_scaffold::{plane_sweep_scaffolds, ScaffoldLike};
 use crate::sequence_index::SequenceIndex;
 
+/// Max bp between a rescued inversion's centre and the diagonal of a flanking forward anchor.
+pub const INVERSION_FLANK_MAX_DEVIATION: u64 = 2_000;
+
 // Re-export filter types for backwards compatibility
 pub use crate::filter_types::{FilterMode, GenomeGrouping, ScoringFunction};
 
@@ -649,11 +652,31 @@ impl PafFilter {
             }
         }
 
+        // Forward anchors per pair as (query centre, target centre - query centre), sorted by query centre.
+        let mut forward_anchors: HashMap<(&str, &str), Vec<(i64, i64)>> = HashMap::new();
+        for mapping in all_original_mappings.iter() {
+            if mapping.strand == '+' && anchor_ranks.contains(&mapping.rank) {
+                let qc = (mapping.query_start + mapping.query_end) as i64 / 2;
+                let tc = (mapping.target_start + mapping.target_end) as i64 / 2;
+                forward_anchors
+                    .entry((&mapping.query_name, &mapping.target_name))
+                    .or_default()
+                    .push((qc, tc - qc));
+            }
+        }
+        for anchors in forward_anchors.values_mut() {
+            anchors.sort_unstable();
+        }
+
         for (chain_idx, chain) in filtered_chains.iter().enumerate() {
             // Only process forward scaffolds - inversions belong to forward diagonals
             if chain.strand != '+' {
                 continue;
             }
+            let pair_anchors = forward_anchors
+                .get(&(chain.query_name.as_str(), chain.target_name.as_str()))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
 
             let chain_id = format!("chain_{}", chain_idx + 1);
             let diagonal_offset = chain.target_start as i64 - chain.query_start as i64;
@@ -692,7 +715,20 @@ impl PafFilter {
                         .unsigned_abs();
                 let perpendicular_distance = (deviation as f64 / std::f64::consts::SQRT_2) as u64;
 
-                if perpendicular_distance <= max_diagonal_distance {
+                // In place: centre near the diagonal of a forward anchor that flanks it on the query
+                let j = pair_anchors.partition_point(|a| a.0 < mapping_q_center as i64);
+                let flank_deviation = [j.wrapping_sub(1), j]
+                    .iter()
+                    .filter_map(|&k| pair_anchors.get(k))
+                    .map(|&(_, d)| {
+                        (mapping_t_center as i64 - mapping_q_center as i64 - d).unsigned_abs()
+                    })
+                    .min()
+                    .unwrap_or(u64::MAX);
+
+                if perpendicular_distance <= max_diagonal_distance
+                    && flank_deviation <= INVERSION_FLANK_MAX_DEVIATION
+                {
                     anchor_ranks.insert(mapping.rank);
                     rank_to_chain_id.insert(mapping.rank, chain_id.clone());
                 }
