@@ -30,7 +30,7 @@ rayon = "1.10"
 byteorder = "1.5"
 tempfile = "3.27"
 ordered-float = "4.0"
-fastga-rs = { git = "https://github.com/pangenome/fastga-rs", rev = "8f06adeecec510cfeb8c4773ea2e2bb88f978c62" }
+fastga-rs = { git = "https://github.com/pangenome/fastga-rs", rev = "d10b442d64584bb1cc210bb9a7608cf4a3f47e4c" }
 wfmash-rs = { git = "https://github.com/pangenome/wfmash-rs", rev = "6f5705627c4ebe142bfcd8782885a885aa1b3edd" }
 tpa = { git = "https://github.com/AndreaGuarracino/tpa", rev = "455663a98be50fae3b802c69c99c9762861defb3" }
 rust-htslib = { version = "1.0.0", default-features = false, features = ["libdeflate"] }
