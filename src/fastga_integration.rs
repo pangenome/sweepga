@@ -361,13 +361,15 @@ impl FastGAIntegration {
     pub fn align_direct_paf(&self, queries: &Path, targets: &Path) -> Result<Vec<u8>> {
         use std::process::Command;
 
-        // Get binary paths
-        let fastga_bin = std::env::var("FASTGA_BIN_DIR")
-            .map(|dir| format!("{}/FastGA", dir))
-            .unwrap_or_else(|_| "FastGA".to_string());
-        let alnto_paf_bin = std::env::var("FASTGA_BIN_DIR")
-            .map(|dir| format!("{}/ALNtoPAF", dir))
-            .unwrap_or_else(|_| "ALNtoPAF".to_string());
+        use fastga_rs::binary_finder::{find_binary, get_binary_dir};
+        // Same binaries as the non-batch path; FastGA runs GIXmake through PATH
+        let fastga_bin = find_binary("FastGA")?;
+        let alnto_paf_bin = find_binary("ALNtoPAF")?;
+        let mut path = get_binary_dir()?.into_os_string();
+        if let Some(rest) = std::env::var_os("PATH") {
+            path.push(":");
+            path.push(rest);
+        }
 
         // Frequency is always set by `FastGAIntegration::new`
         let kmer_freq = self
@@ -403,7 +405,8 @@ impl FastGAIntegration {
 
         // Build FastGA command - output to .1aln format
         let mut cmd = Command::new(&fastga_bin);
-        cmd.arg(format!("-1:{}", temp_aln_filename.to_string_lossy()))
+        cmd.env("PATH", path)
+            .arg(format!("-1:{}", temp_aln_filename.to_string_lossy()))
             .arg(format!("-T{}", self.config.num_threads));
         if self.haplotype_seeds {
             cmd.arg("-H");
@@ -432,7 +435,7 @@ impl FastGAIntegration {
 
         let output = cmd
             .output()
-            .with_context(|| format!("Failed to run FastGA: {}", fastga_bin))?;
+            .with_context(|| format!("Failed to run FastGA: {}", fastga_bin.display()))?;
 
         if !output.status.success() {
             let _ = std::fs::remove_file(&temp_aln);
@@ -446,7 +449,7 @@ impl FastGAIntegration {
             .arg(temp_aln_filename)
             .current_dir(working_dir)
             .output()
-            .with_context(|| format!("Failed to run ALNtoPAF: {}", alnto_paf_bin))?;
+            .with_context(|| format!("Failed to run ALNtoPAF: {}", alnto_paf_bin.display()))?;
 
         // Keep the .1aln when ALNtoPAF fails, so the failure can be reproduced
         if !output.status.success() {
