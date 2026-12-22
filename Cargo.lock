@@ -1880,7 +1880,7 @@ dependencies = [
 [[package]]
 name = "tpa"
 version = "0.1.0"
-source = "git+https://github.com/AndreaGuarracino/tpa?rev=455663a98be50fae3b802c69c99c9762861defb3#455663a98be50fae3b802c69c99c9762861defb3"
+source = "git+https://github.com/AndreaGuarracino/tpa?rev=5ceefe8d38a33d9c65e6cb4c2f453c2a6fe75f5c#5ceefe8d38a33d9c65e6cb4c2f453c2a6fe75f5c"
 dependencies = [
  "bgzip",
  "env_logger",
