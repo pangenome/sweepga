@@ -75,7 +75,7 @@ fn test_paf_vs_1aln_internal_representation() {
     println!("Converting .1aln to PAF...");
     let paf_path = "/tmp/test_format_reading.paf";
     let output = Command::new(&alnto_paf)
-        .arg("-T1")
+        .args(["-T1", "-x"])
         .arg("/tmp/test_format_reading")
         .output();
 
